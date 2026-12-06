@@ -4,15 +4,17 @@
 //! document, renders the panels and forwards requests to the http thread.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
 use eframe::egui;
 use tongs::curl;
 use tongs::http::{spawn_engine, Engine};
 use tongs::model::{
-    new_id, ApiKeyLocation, Auth, Collection, EnvVar, Job, Method, Reply, ResponseData, SavedRequest,
+    new_id, ApiKeyLocation, Auth, Collection, EnvVar, GrantType, Job, Method, Reply, ResponseData,
+    SavedRequest,
 };
+use tongs::oauth;
 use tongs::store::Workspace;
 use tongs::{highlight, interp, postman};
 
@@ -189,6 +191,12 @@ struct Tongs {
     curl_open: bool,
     curl_text: String,
 
+    oauth_tx: Sender<Result<oauth::Token, String>>,
+    oauth_rx: Receiver<Result<oauth::Token, String>>,
+    oauth_pending: bool,
+    oauth_flow: Option<oauth::Flow>,
+    oauth_code: String,
+
     engine: Engine,
     reply_rx: Receiver<Reply>,
     response: Option<ResponseData>,
@@ -200,6 +208,7 @@ struct Tongs {
 
 impl Tongs {
     fn new(engine: Engine, reply_rx: Receiver<Reply>) -> Self {
+        let (oauth_tx, oauth_rx) = channel();
         Self {
             workspace: Workspace::load(),
             interpolated_vars: HashMap::new(),
@@ -218,6 +227,11 @@ impl Tongs {
             notice: None,
             curl_open: false,
             curl_text: String::new(),
+            oauth_tx,
+            oauth_rx,
+            oauth_pending: false,
+            oauth_flow: None,
+            oauth_code: String::new(),
             engine,
             reply_rx,
             response: None,
@@ -272,6 +286,25 @@ impl Tongs {
                 key: self.interpolate(key),
                 value: self.interpolate(value),
                 location: *location,
+            },
+            Auth::OAuth2 {
+                client_id,
+                client_secret,
+                auth_url,
+                token_url,
+                scope,
+                grant,
+                access_token,
+                token_var,
+            } => Auth::OAuth2 {
+                client_id: self.interpolate(client_id),
+                client_secret: self.interpolate(client_secret),
+                auth_url: self.interpolate(auth_url),
+                token_url: self.interpolate(token_url),
+                scope: self.interpolate(scope),
+                grant: *grant,
+                access_token: self.interpolate(access_token),
+                token_var: token_var.clone(),
             },
         };
 
@@ -949,12 +982,149 @@ impl Tongs {
         }
     }
 
+    /// Starts the configured OAuth 2.0 grant.
+    fn start_oauth(&mut self) {
+        let Auth::OAuth2 {
+            client_id,
+            client_secret,
+            auth_url,
+            token_url,
+            scope,
+            grant,
+            ..
+        } = self.auth.clone()
+        else {
+            return;
+        };
+
+        match grant {
+            GrantType::ClientCredentials => {
+                let http = self.engine.client(false);
+                let tx = self.oauth_tx.clone();
+                self.oauth_pending = true;
+                self.engine.handle().spawn(async move {
+                    let result =
+                        oauth::client_credentials(&http, &client_id, &client_secret, &token_url, &scope)
+                            .await;
+                    let _ = tx.send(result);
+                });
+            }
+            GrantType::AuthorizationCode => {
+                match oauth::begin_authorization_code(
+                    &client_id,
+                    &client_secret,
+                    &auth_url,
+                    &token_url,
+                    &scope,
+                ) {
+                    Ok(flow) => {
+                        let copied = copy_to_clipboard(&flow.authorize_url);
+                        self.oauth_flow = Some(flow);
+                        self.notice = Some(match copied {
+                            Ok(()) => "authorize URL copied — open it in a browser, then paste the code"
+                                .to_string(),
+                            Err(err) => format!("copy this URL manually ({err})"),
+                        });
+                    }
+                    Err(err) => self.notice = Some(format!("OAuth 2.0: {err}")),
+                }
+            }
+        }
+    }
+
+    /// Exchanges the pasted authorization code using the PKCE verifier.
+    fn exchange_oauth_code(&mut self) {
+        let Some(flow) = self.oauth_flow.clone() else {
+            self.notice = Some("click Get token first to open the authorization URL".to_string());
+            return;
+        };
+
+        let Auth::OAuth2 {
+            client_id,
+            client_secret,
+            token_url,
+            ..
+        } = self.auth.clone()
+        else {
+            return;
+        };
+
+        let http = self.engine.client(false);
+        let tx = self.oauth_tx.clone();
+        let code = self.oauth_code.clone();
+        self.oauth_pending = true;
+        self.engine.handle().spawn(async move {
+            let result = oauth::exchange_code(
+                &http,
+                &client_id,
+                &client_secret,
+                &token_url,
+                &code,
+                &flow.verifier,
+            )
+            .await;
+            let _ = tx.send(result);
+        });
+    }
+
+    /// Applies finished token requests.
+    fn drain_oauth(&mut self) {
+        while let Ok(result) = self.oauth_rx.try_recv() {
+            self.oauth_pending = false;
+            match result {
+                Ok(token) => {
+                    let var = match &self.auth {
+                        Auth::OAuth2 { token_var, .. } => token_var.clone(),
+                        _ => String::new(),
+                    };
+                    let var = if var.trim().is_empty() {
+                        "access_token".to_string()
+                    } else {
+                        var.trim().to_string()
+                    };
+
+                    self.set_env_var(&var, &token.access_token);
+                    if let Auth::OAuth2 { access_token, .. } = &mut self.auth {
+                        *access_token = token.access_token.clone();
+                    }
+
+                    self.dirty = true;
+                    self.notice = Some(format!("access token stored in {{{{{var}}}}}"));
+                }
+                Err(err) => self.notice = Some(format!("OAuth 2.0: {err}")),
+            }
+        }
+    }
+
+    /// Writes one environment variable, creating it when missing.
+    fn set_env_var(&mut self, key: &str, value: &str) {
+        match self
+            .workspace
+            .environment
+            .vars
+            .iter_mut()
+            .find(|var| var.key == key)
+        {
+            Some(var) => {
+                var.value = value.to_string();
+                var.enabled = true;
+            }
+            None => self.workspace.environment.vars.push(EnvVar {
+                key: key.to_string(),
+                value: value.to_string(),
+                enabled: true,
+            }),
+        }
+        self.interpolated_vars = interp::vars_from(&self.workspace.environment);
+    }
+
     fn auth_editor(&mut self, ui: &mut egui::Ui) {
         let mut kind = match self.auth {
             Auth::None => 0,
             Auth::Bearer { .. } => 1,
             Auth::Basic { .. } => 2,
             Auth::ApiKey { .. } => 3,
+            Auth::OAuth2 { .. } => 4,
         };
 
         egui::ComboBox::from_id_salt("auth_kind")
@@ -962,6 +1132,7 @@ impl Tongs {
                 1 => "Bearer token",
                 2 => "Basic auth",
                 3 => "API key",
+                4 => "OAuth 2.0",
                 _ => "No auth",
             })
             .show_ui(ui, |ui| {
@@ -969,7 +1140,11 @@ impl Tongs {
                 ui.selectable_value(&mut kind, 1, "Bearer token");
                 ui.selectable_value(&mut kind, 2, "Basic auth");
                 ui.selectable_value(&mut kind, 3, "API key");
+                ui.selectable_value(&mut kind, 4, "OAuth 2.0");
             });
+
+        let mut get_token = false;
+        let mut exchange = false;
 
         match kind {
             1 => {
@@ -1037,9 +1212,146 @@ impl Tongs {
                     });
                 }
             }
+            4 => {
+                if !matches!(self.auth, Auth::OAuth2 { .. }) {
+                    self.auth = Auth::OAuth2 {
+                        client_id: String::new(),
+                        client_secret: String::new(),
+                        auth_url: String::new(),
+                        token_url: String::new(),
+                        scope: String::new(),
+                        grant: GrantType::AuthorizationCode,
+                        access_token: String::new(),
+                        token_var: "access_token".to_string(),
+                    };
+                }
+
+                let Auth::OAuth2 {
+                    client_id,
+                    client_secret,
+                    auth_url,
+                    token_url,
+                    scope,
+                    grant,
+                    access_token,
+                    token_var,
+                } = &mut self.auth
+                else {
+                    return;
+                };
+
+                egui::Grid::new("oauth_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Grant");
+                        egui::ComboBox::from_id_salt("oauth_grant")
+                            .selected_text(grant.label())
+                            .show_ui(ui, |ui| {
+                                for option in GrantType::ALL {
+                                    ui.selectable_value(grant, option, option.label());
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("client_id");
+                        ui.add(
+                            egui::TextEdit::singleline(client_id).desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+
+                        ui.label("client_secret");
+                        ui.add(
+                            egui::TextEdit::singleline(client_secret)
+                                .password(true)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+
+                        ui.label("auth URL");
+                        ui.add(
+                            egui::TextEdit::singleline(auth_url)
+                                .hint_text("https://provider/authorize")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+
+                        ui.label("token URL");
+                        ui.add(
+                            egui::TextEdit::singleline(token_url)
+                                .hint_text("https://provider/token")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+
+                        ui.label("scope");
+                        ui.add(
+                            egui::TextEdit::singleline(scope)
+                                .hint_text("read write")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+
+                        ui.label("store as");
+                        ui.add(
+                            egui::TextEdit::singleline(token_var)
+                                .hint_text("access_token")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.horizontal(|ui| {
+                    let label = match grant {
+                        GrantType::ClientCredentials => "Get token",
+                        GrantType::AuthorizationCode => "Get token (open browser)",
+                    };
+                    if ui
+                        .add_enabled(!self.oauth_pending, egui::Button::new(label))
+                        .clicked()
+                    {
+                        get_token = true;
+                    }
+                    if self.oauth_pending {
+                        ui.spinner();
+                    }
+                    if !access_token.is_empty() {
+                        ui.label(
+                            egui::RichText::new("token ready")
+                                .color(egui::Color32::from_rgb(0x2e, 0xa0, 0x43)),
+                        );
+                    }
+                });
+
+                if matches!(grant, GrantType::AuthorizationCode) {
+                    if let Some(flow) = &self.oauth_flow {
+                        ui.label(egui::RichText::new(&flow.authorize_url).monospace().weak());
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.oauth_code)
+                                .hint_text("code from the redirect URL")
+                                .desired_width((ui.available_width() - 110.0).max(120.0)),
+                        );
+                        if ui
+                            .add_enabled(!self.oauth_pending, egui::Button::new("Exchange"))
+                            .clicked()
+                        {
+                            exchange = true;
+                        }
+                    });
+                }
+            }
             _ => {
                 self.auth = Auth::None;
             }
+        }
+
+        if get_token {
+            self.start_oauth();
+        }
+        if exchange {
+            self.exchange_oauth_code();
         }
     }
 
@@ -1132,6 +1444,7 @@ impl Tongs {
 impl eframe::App for Tongs {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_replies();
+        self.drain_oauth();
         self.interpolated_vars = interp::vars_from(&self.workspace.environment);
         if self.in_flight {
             ctx.request_repaint_after(Duration::from_millis(50));

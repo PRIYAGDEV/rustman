@@ -148,6 +148,9 @@ pub async fn execute(
         Auth::Basic { username, password } => {
             request = request.basic_auth(username, Some(password));
         }
+        Auth::OAuth2 { access_token, .. } if !access_token.is_empty() => {
+            request = request.bearer_auth(access_token);
+        }
         Auth::ApiKey {
             key,
             value,

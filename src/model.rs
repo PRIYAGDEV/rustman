@@ -54,6 +54,26 @@ pub enum ApiKeyLocation {
     Query,
 }
 
+/// The OAuth 2.0 grants the Auth tab can run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantType {
+    #[default]
+    AuthorizationCode,
+    ClientCredentials,
+}
+
+impl GrantType {
+    pub const ALL: [GrantType; 2] = [GrantType::AuthorizationCode, GrantType::ClientCredentials];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GrantType::AuthorizationCode => "Authorization code",
+            GrantType::ClientCredentials => "Client credentials",
+        }
+    }
+}
+
 /// Authentication attached to a saved request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -72,6 +92,31 @@ pub enum Auth {
         value: String,
         location: ApiKeyLocation,
     },
+    OAuth2 {
+        client_id: String,
+        client_secret: String,
+        auth_url: String,
+        token_url: String,
+        scope: String,
+        grant: GrantType,
+        /// Last access token obtained through "Get Token".
+        access_token: String,
+        /// Environment variable the token is also stored in.
+        token_var: String,
+    },
+}
+
+impl Auth {
+    /// Short label for the Auth dropdown.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Auth::None => "No auth",
+            Auth::Bearer { .. } => "Bearer token",
+            Auth::Basic { .. } => "Basic auth",
+            Auth::ApiKey { .. } => "API key",
+            Auth::OAuth2 { .. } => "OAuth 2.0",
+        }
+    }
 }
 
 /// A request stored inside a collection.
