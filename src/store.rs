@@ -19,6 +19,12 @@ const COLLECTIONS_FILE: &str = "collections.json";
 const ENVIRONMENT_FILE: &str = "environment.json";
 /// Recent request history document.
 const HISTORY_FILE: &str = "history.json";
+/// The most recent collection run.
+pub const LAST_RUN_FILE: &str = "last-run.json";
+/// Mock server routes.
+pub const MOCKS_FILE: &str = "mocks.json";
+/// Monitors.
+pub const MONITORS_FILE: &str = "monitors.json";
 
 /// How many history entries are kept on disk and in memory.
 const HISTORY_LIMIT: usize = 100;
@@ -90,6 +96,18 @@ impl Workspace {
         );
         self.history.truncate(HISTORY_LIMIT);
     }
+}
+
+/// Saves one standalone document into the user's directory.
+pub fn save_document<T: Serialize + ?Sized>(name: &str, value: &T) -> std::io::Result<()> {
+    let base = dir();
+    std::fs::create_dir_all(&base)?;
+    write_json(&base, name, value)
+}
+
+/// Loads one standalone document, falling back to `Default` when missing.
+pub fn load_document<T: DeserializeOwned + Default>(name: &str) -> T {
+    read_json(&dir(), name)
 }
 
 /// Current wall-clock time in unix seconds (0 if the clock is before the epoch).

@@ -10,5 +10,6 @@ pub mod interp;
 pub mod model;
 pub mod oauth;
 pub mod postman;
+pub mod runner;
 pub mod scripts;
 pub mod store;

@@ -4,7 +4,9 @@
 //! document, renders the panels and forwards requests to the http thread.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
@@ -16,7 +18,8 @@ use tongs::model::{
 };
 use tongs::oauth;
 use tongs::scripts::{self, TestResult};
-use tongs::store::Workspace;
+use tongs::runner::{self, LastRun, RunRow, RunnerEvent};
+use tongs::store::{self, Workspace};
 use tongs::{highlight, interp, postman};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +44,7 @@ enum Action {
     DeleteRequest(usize, usize),
     SelectRequest(usize, usize),
     ReplayHistory(usize),
+    RunCollection(usize),
 }
 
 fn method_color(method: Method) -> egui::Color32 {
@@ -95,48 +99,6 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     clipboard
         .set_text(text.to_string())
         .map_err(|err| format!("clipboard write failed: {err}"))
-}
-
-/// Applies `{{var}}` interpolation to every string an auth variant holds.
-fn interpolate_auth(auth: &Auth, vars: &HashMap<String, String>) -> Auth {
-    match auth {
-        Auth::None => Auth::None,
-        Auth::Bearer { token } => Auth::Bearer {
-            token: interp::interpolate(token, vars),
-        },
-        Auth::Basic { username, password } => Auth::Basic {
-            username: interp::interpolate(username, vars),
-            password: interp::interpolate(password, vars),
-        },
-        Auth::ApiKey {
-            key,
-            value,
-            location,
-        } => Auth::ApiKey {
-            key: interp::interpolate(key, vars),
-            value: interp::interpolate(value, vars),
-            location: *location,
-        },
-        Auth::OAuth2 {
-            client_id,
-            client_secret,
-            auth_url,
-            token_url,
-            scope,
-            grant,
-            access_token,
-            token_var,
-        } => Auth::OAuth2 {
-            client_id: interp::interpolate(client_id, vars),
-            client_secret: interp::interpolate(client_secret, vars),
-            auth_url: interp::interpolate(auth_url, vars),
-            token_url: interp::interpolate(token_url, vars),
-            scope: interp::interpolate(scope, vars),
-            grant: *grant,
-            access_token: interp::interpolate(access_token, vars),
-            token_var: token_var.clone(),
-        },
-    }
 }
 
 /// Pretty-prints a JSON body, leaving anything else untouched.
@@ -238,6 +200,21 @@ struct Tongs {
     curl_open: bool,
     curl_text: String,
 
+    runner_open: bool,
+    runner_collection: Option<usize>,
+    runner_iterations: u32,
+    runner_delay_ms: u64,
+    runner_rows: Vec<RunRow>,
+    runner_data: Vec<HashMap<String, String>>,
+    runner_data_path: Option<String>,
+    runner_data_error: Option<String>,
+    runner_last: Option<LastRun>,
+    runner_running: bool,
+    runner_tx: Sender<RunnerEvent>,
+    runner_rx: Receiver<RunnerEvent>,
+    runner_stop: Arc<AtomicBool>,
+    last_run: LastRun,
+
     pre_script: String,
     post_script: String,
     test_results: Vec<TestResult>,
@@ -262,6 +239,8 @@ struct Tongs {
 impl Tongs {
     fn new(engine: Engine, reply_rx: Receiver<Reply>) -> Self {
         let (oauth_tx, oauth_rx) = channel();
+        let (runner_tx, runner_rx) = channel();
+        let last_run: LastRun = store::load_document(store::LAST_RUN_FILE);
         Self {
             workspace: Workspace::load(),
             interpolated_vars: HashMap::new(),
@@ -280,6 +259,20 @@ impl Tongs {
             notice: None,
             curl_open: false,
             curl_text: String::new(),
+            runner_open: false,
+            runner_collection: None,
+            runner_iterations: 1,
+            runner_delay_ms: 0,
+            runner_rows: Vec::new(),
+            runner_data: Vec::new(),
+            runner_data_path: None,
+            runner_data_error: None,
+            runner_last: None,
+            runner_running: false,
+            runner_tx,
+            runner_rx,
+            runner_stop: Arc::new(AtomicBool::new(false)),
+            last_run,
             pre_script: String::new(),
             post_script: String::new(),
             test_results: Vec::new(),
@@ -374,7 +367,7 @@ impl Tongs {
             url,
             headers,
             body,
-            auth: interpolate_auth(&self.auth, &vars),
+            auth: interp::auth(&self.auth, &vars),
             timeout_secs: self.timeout_secs,
             insecure: self.insecure,
         };
@@ -611,6 +604,13 @@ impl Tongs {
                                     workspace.collections.iter_mut().enumerate()
                                 {
                                     ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button("\u{25b6}")
+                                            .on_hover_text("Run this collection")
+                                            .clicked()
+                                        {
+                                            actions.push(Action::RunCollection(collection_index));
+                                        }
                                         if ui.small_button("+").on_hover_text("Add request").clicked()
                                         {
                                             actions.push(Action::AddRequest(collection_index));
@@ -845,6 +845,14 @@ impl Tongs {
                         self.selected = Some((collection_index, request_index));
                     }
                 }
+                Action::RunCollection(index) => {
+                    if self.workspace.collections.get(index).is_some() {
+                        self.runner_open = true;
+                        self.runner_collection = Some(index);
+                        self.runner_rows.clear();
+                        self.runner_last = None;
+                    }
+                }
                 Action::ReplayHistory(index) => {
                     if let Some(entry) = self.workspace.history.get(index) {
                         self.method = entry.method;
@@ -1006,6 +1014,235 @@ impl Tongs {
             self.import_curl();
         } else if !open {
             self.curl_open = false;
+        }
+    }
+
+    /// Starts the run configured in the modal.
+    fn start_runner(&mut self) {
+        let Some(index) = self.runner_collection else {
+            return;
+        };
+
+        let Some(collection) = self.workspace.collections.get(index) else {
+            return;
+        };
+
+        let requests = runner::flatten(&collection.requests);
+        if requests.is_empty() {
+            self.notice = Some("that collection has no requests to run".to_string());
+            return;
+        }
+
+        let collection_name = if collection.name.trim().is_empty() {
+            "Untitled collection".to_string()
+        } else {
+            collection.name.clone()
+        };
+
+        let config = runner::RunConfig {
+            iterations: self.runner_iterations.max(1),
+            delay_ms: self.runner_delay_ms,
+            data: self.runner_data.clone(),
+        };
+
+        self.runner_rows.clear();
+        self.runner_last = None;
+        self.runner_running = true;
+        self.runner_stop = Arc::new(AtomicBool::new(false));
+
+        runner::spawn(
+            &self.engine,
+            collection_name,
+            requests,
+            self.vars(),
+            config,
+            self.runner_stop.clone(),
+            self.runner_tx.clone(),
+        );
+    }
+
+    fn stop_runner(&mut self) {
+        self.runner_stop.store(true, Ordering::SeqCst);
+        self.notice = Some("stopping the run…".to_string());
+    }
+
+    /// Applies runner progress from the background task.
+    fn drain_runner(&mut self) {
+        while let Ok(event) = self.runner_rx.try_recv() {
+            match event {
+                RunnerEvent::Row(row) => self.runner_rows.push(*row),
+                RunnerEvent::Finished(run) | RunnerEvent::Stopped(run) => {
+                    let run = *run;
+                    self.runner_rows = run.rows.clone();
+                    self.runner_running = false;
+                    self.runner_last = Some(run.clone());
+                    self.last_run = run.clone();
+
+                    if let Err(err) = store::save_document(store::LAST_RUN_FILE, &run) {
+                        self.notice = Some(format!("could not save the last run: {err}"));
+                    } else {
+                        self.notice = Some(format!(
+                            "run {}: {} passed, {} failed",
+                            if run.aborted { "stopped" } else { "finished" },
+                            run.passed(),
+                            run.failed()
+                        ));
+                    }
+                }
+                RunnerEvent::Failed(err) => {
+                    self.runner_running = false;
+                    self.notice = Some(err);
+                }
+            }
+        }
+    }
+
+    fn runner_modal(&mut self, ctx: &egui::Context) {
+        if !self.runner_open {
+            return;
+        }
+
+        let mut open = true;
+        let mut start = false;
+        let mut stop = false;
+
+        egui::Window::new("Collection runner")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(720.0)
+            .default_height(440.0)
+            .show(ctx, |ui| {
+                let collection_name = self
+                    .runner_collection
+                    .and_then(|index| self.workspace.collections.get(index))
+                    .map(|collection| collection.name.clone())
+                    .unwrap_or_else(|| "—".to_string());
+
+                ui.horizontal(|ui| {
+                    ui.label("Collection");
+                    ui.label(egui::RichText::new(collection_name).strong());
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Iterations");
+                    ui.add_enabled(
+                        !self.runner_running,
+                        egui::DragValue::new(&mut self.runner_iterations).range(1..=1000),
+                    );
+                    ui.add_space(10.0);
+                    ui.label("Delay");
+                    ui.add_enabled(
+                        !self.runner_running,
+                        egui::DragValue::new(&mut self.runner_delay_ms)
+                            .range(0..=60_000)
+                            .suffix(" ms"),
+                    );
+                });
+
+                ui.horizontal(|ui| {
+                    if self.runner_running {
+                        if ui.button("Stop").clicked() {
+                            stop = true;
+                        }
+                        ui.spinner();
+                    } else if ui.button("Start").clicked() {
+                        start = true;
+                    }
+                });
+
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("runner_results")
+                    .max_height(240.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.runner_rows.is_empty() {
+                            ui.label(egui::RichText::new("No results yet.").weak());
+                        }
+
+                        egui::Grid::new("runner_table")
+                            .num_columns(5)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for heading in ["#", "Name", "Status", "Time", "Tests"] {
+                                    ui.label(egui::RichText::new(heading).strong());
+                                }
+                                ui.end_row();
+
+                                for row in &self.runner_rows {
+                                    let color = if row.failed() {
+                                        egui::Color32::from_rgb(0xd9, 0x30, 0x25)
+                                    } else {
+                                        egui::Color32::from_rgb(0x2e, 0xa0, 0x43)
+                                    };
+
+                                    ui.label(
+                                        egui::RichText::new(row.iteration.to_string()).color(color),
+                                    );
+                                    ui.label(egui::RichText::new(&row.name).color(color));
+                                    let status = row
+                                        .status
+                                        .map(|code| code.to_string())
+                                        .unwrap_or_else(|| "err".to_string());
+                                    ui.label(egui::RichText::new(status).color(color));
+                                    ui.label(
+                                        egui::RichText::new(format!("{} ms", row.elapsed_ms))
+                                            .color(color),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}/{}",
+                                            row.tests_passed,
+                                            row.tests_passed + row.tests_failed
+                                        ))
+                                        .color(color),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+
+                ui.separator();
+
+                let summary = self.runner_last.as_ref();
+                match summary {
+                    Some(run) => {
+                        ui.label(format!(
+                            "{} requests · {} passed · {} failed{}",
+                            run.rows.len(),
+                            run.passed(),
+                            run.failed(),
+                            if run.aborted { " · stopped early" } else { "" }
+                        ));
+                    }
+                    None => {
+                        let previous = &self.last_run;
+                        if previous.rows.is_empty() {
+                            ui.label(egui::RichText::new("No run yet.").weak());
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Previous run of {}: {} passed, {} failed",
+                                    previous.collection,
+                                    previous.passed(),
+                                    previous.failed()
+                                ))
+                                .weak(),
+                            );
+                        }
+                    }
+                }
+            });
+
+        if start {
+            self.start_runner();
+        }
+        if stop {
+            self.stop_runner();
+        }
+        if !open {
+            self.runner_open = false;
         }
     }
 
@@ -1602,14 +1839,16 @@ impl eframe::App for Tongs {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_replies();
         self.drain_oauth();
+        self.drain_runner();
         self.interpolated_vars = interp::vars_from(&self.workspace.environment);
-        if self.in_flight {
+        if self.in_flight || self.runner_running || self.oauth_pending {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
         self.top_bar(ctx);
         self.sidebar(ctx);
         self.curl_modal(ctx);
+        self.runner_modal(ctx);
 
         egui::TopBottomPanel::bottom("post_script_panel")
             .resizable(true)

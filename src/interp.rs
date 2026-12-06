@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::model::Environment;
+use crate::model::{Auth, Environment};
 
 /// Collects the enabled variables of an environment into a lookup map.
 pub fn vars_from(environment: &Environment) -> HashMap<String, String> {
@@ -18,6 +18,48 @@ pub fn vars_from(environment: &Environment) -> HashMap<String, String> {
         }
     }
     vars
+}
+
+/// Applies interpolation to every string an auth variant holds.
+pub fn auth(auth: &Auth, vars: &HashMap<String, String>) -> Auth {
+    match auth {
+        Auth::None => Auth::None,
+        Auth::Bearer { token } => Auth::Bearer {
+            token: interpolate(token, vars),
+        },
+        Auth::Basic { username, password } => Auth::Basic {
+            username: interpolate(username, vars),
+            password: interpolate(password, vars),
+        },
+        Auth::ApiKey {
+            key,
+            value,
+            location,
+        } => Auth::ApiKey {
+            key: interpolate(key, vars),
+            value: interpolate(value, vars),
+            location: *location,
+        },
+        Auth::OAuth2 {
+            client_id,
+            client_secret,
+            auth_url,
+            token_url,
+            scope,
+            grant,
+            access_token,
+            token_var,
+        } => Auth::OAuth2 {
+            client_id: interpolate(client_id, vars),
+            client_secret: interpolate(client_secret, vars),
+            auth_url: interpolate(auth_url, vars),
+            token_url: interpolate(token_url, vars),
+            scope: interpolate(scope, vars),
+            grant: *grant,
+            access_token: interpolate(access_token, vars),
+            token_var: token_var.clone(),
+        },
+    }
 }
 
 /// Replaces every `{{name}}` whose name exists in `vars`; unknown names are left.
