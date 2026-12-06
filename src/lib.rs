@@ -8,6 +8,7 @@ pub mod graphql;
 pub mod highlight;
 pub mod http;
 pub mod interp;
+pub mod mocks;
 pub mod model;
 pub mod oauth;
 pub mod openapi;

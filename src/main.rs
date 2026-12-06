@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui;
@@ -14,6 +15,7 @@ use tongs::curl;
 use tongs::http::{spawn_engine, Engine};
 use tongs::graphql;
 use tongs::http::execute;
+use tongs::mocks::{self, MockDocument, MockLogEntry, MockRoute};
 use tongs::model::{
     new_id, ApiKeyLocation, Auth, Collection, EnvVar, GrantType, Job, Method, Reply, RequestKind,
     ResponseData, SavedRequest,
@@ -40,6 +42,7 @@ enum SidebarSection {
     Collections,
     History,
     Environment,
+    Mocks,
 }
 
 /// A deferred sidebar mutation, applied after the borrow of the workspace ends.
@@ -226,6 +229,15 @@ struct Tongs {
     introspection_tx: Sender<Result<String, String>>,
     introspection_rx: Receiver<Result<String, String>>,
 
+    mock_routes: Vec<MockRoute>,
+    mock_port: u16,
+    mock_server: Option<tokio_util::sync::CancellationToken>,
+    mock_running_port: Option<u16>,
+    mock_routes_shared: Arc<Mutex<Vec<MockRoute>>>,
+    mock_log: VecDeque<MockLogEntry>,
+    mock_log_tx: Sender<MockLogEntry>,
+    mock_log_rx: Receiver<MockLogEntry>,
+
     runner_open: bool,
     runner_collection: Option<usize>,
     runner_iterations: u32,
@@ -268,6 +280,8 @@ impl Tongs {
         let (runner_tx, runner_rx) = channel();
         let (introspection_tx, introspection_rx) = channel();
         let (ws_tx, ws_rx) = channel();
+        let (mock_log_tx, mock_log_rx) = channel();
+        let mocks: MockDocument = store::load_document(store::MOCKS_FILE);
         let last_run: LastRun = store::load_document(store::LAST_RUN_FILE);
         Self {
             workspace: Workspace::load(),
@@ -300,6 +314,14 @@ impl Tongs {
             introspection_pending: false,
             introspection_tx,
             introspection_rx,
+            mock_routes: mocks.routes,
+            mock_port: mocks.port,
+            mock_server: None,
+            mock_running_port: None,
+            mock_routes_shared: Arc::new(Mutex::new(Vec::new())),
+            mock_log: VecDeque::new(),
+            mock_log_tx,
+            mock_log_rx,
             runner_open: false,
             runner_collection: None,
             runner_iterations: 1,
@@ -337,6 +359,14 @@ impl Tongs {
     fn persist(&mut self) {
         if let Err(err) = self.workspace.save() {
             self.notice = Some(format!("could not save workspace: {err}"));
+        }
+
+        let mocks = MockDocument {
+            port: self.mock_port,
+            routes: self.mock_routes.clone(),
+        };
+        if let Err(err) = store::save_document(store::MOCKS_FILE, &mocks) {
+            self.notice = Some(format!("could not save mocks: {err}"));
         }
     }
 
@@ -657,6 +687,12 @@ impl Tongs {
                     {
                         self.section = SidebarSection::Environment;
                     }
+                    if ui
+                        .selectable_label(self.section == SidebarSection::Mocks, "Mocks")
+                        .clicked()
+                    {
+                        self.section = SidebarSection::Mocks;
+                    }
                 });
                 ui.separator();
 
@@ -818,6 +854,218 @@ impl Tongs {
                             });
                         if let Some(index) = replay {
                             actions.push(Action::ReplayHistory(index));
+                        }
+                    }
+                    SidebarSection::Mocks => {
+                        let mut start = false;
+                        let mut stop = false;
+                        let mut changed = false;
+
+                        ui.label(egui::RichText::new("Mock server").strong());
+                        ui.horizontal(|ui| {
+                            ui.label("Port");
+                            ui.add_enabled(
+                                self.mock_server.is_none(),
+                                egui::DragValue::new(&mut self.mock_port).range(1024..=65535),
+                            );
+                            if self.mock_server.is_some() {
+                                if ui.button("Stop").clicked() {
+                                    stop = true;
+                                }
+                            } else if ui.button("Start Server").clicked() {
+                                start = true;
+                            }
+                        });
+
+                        match (self.mock_server.is_some(), self.mock_running_port) {
+                            (true, Some(port)) => {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "listening on http://127.0.0.1:{port}"
+                                    ))
+                                    .color(egui::Color32::from_rgb(0x2e, 0xa0, 0x43)),
+                                );
+                            }
+                            _ => {
+                                ui.label(egui::RichText::new("stopped").weak());
+                            }
+                        };
+
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Routes").weak());
+                            if ui.small_button("+ route").clicked() {
+                                self.mock_routes.push(MockRoute::default());
+                                changed = true;
+                            }
+                        });
+
+                        let mut remove = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("mock_routes_scroll")
+                            .max_height(230.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if self.mock_routes.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "No routes yet — add one, then press Start Server.",
+                                        )
+                                        .weak(),
+                                    );
+                                }
+
+                                for (index, route) in self.mock_routes.iter_mut().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        egui::ComboBox::from_id_salt(("mock_method", index))
+                                            .width(78.0)
+                                            .selected_text(
+                                                egui::RichText::new(route.method.as_str())
+                                                    .color(method_color(route.method)),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                for method in Method::ALL {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut route.method,
+                                                            method,
+                                                            method.as_str(),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut route.path)
+                                                    .hint_text("/users/:id")
+                                                    .desired_width(
+                                                        (ui.available_width() - 100.0).max(60.0),
+                                                    ),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut route.status)
+                                                    .range(100..=599),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+
+                                        if ui.small_button("x").clicked() {
+                                            remove = Some(index);
+                                        }
+                                    });
+
+                                    egui::CollapsingHeader::new("response")
+                                        .id_salt(("mock_response", index))
+                                        .default_open(false)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label("delay");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut route.delay_ms)
+                                                            .range(0..=60_000)
+                                                            .suffix(" ms"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            });
+
+                                            ui.label(
+                                                egui::RichText::new("Headers: Key: Value per line")
+                                                    .weak(),
+                                            );
+                                            let mut headers = headers_to_text(&route.headers);
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::multiline(&mut headers)
+                                                        .code_editor()
+                                                        .desired_rows(2)
+                                                        .desired_width(f32::INFINITY),
+                                                )
+                                                .changed()
+                                            {
+                                                route.headers = parse_header_lines(&headers);
+                                                changed = true;
+                                            }
+
+                                            ui.label(egui::RichText::new("Body").weak());
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::multiline(&mut route.body)
+                                                        .code_editor()
+                                                        .desired_rows(3)
+                                                        .desired_width(f32::INFINITY),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        });
+                                }
+
+                                if let Some(index) = remove {
+                                    self.mock_routes.remove(index);
+                                }
+                            });
+
+                        if changed || remove.is_some() {
+                            self.dirty = true;
+                            self.sync_mock_routes();
+                        }
+
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Incoming requests ({})",
+                                self.mock_log.len()
+                            ))
+                            .weak(),
+                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("mock_log_scroll")
+                            .max_height(150.0)
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if self.mock_log.is_empty() {
+                                    ui.label(egui::RichText::new("Nothing yet.").weak());
+                                }
+                                for entry in &self.mock_log {
+                                    let color = if entry.matched {
+                                        egui::Color32::from_rgb(0x2e, 0xa0, 0x43)
+                                    } else {
+                                        egui::Color32::from_rgb(0xd9, 0x30, 0x25)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} {} \u{2192} {}",
+                                            entry.method, entry.path, entry.status
+                                        ))
+                                        .monospace()
+                                        .color(color),
+                                    );
+                                }
+                            });
+
+                        if start {
+                            self.start_mock_server();
+                        }
+                        if stop {
+                            self.stop_mock_server();
                         }
                     }
                     SidebarSection::Environment => {
@@ -1290,6 +1538,50 @@ impl Tongs {
                     self.runner_running = false;
                     self.notice = Some(err);
                 }
+            }
+        }
+    }
+
+    fn sync_mock_routes(&self) {
+        if let Ok(mut guard) = self.mock_routes_shared.lock() {
+            *guard = self.mock_routes.clone();
+        }
+    }
+
+    fn start_mock_server(&mut self) {
+        self.sync_mock_routes();
+
+        let token = tokio_util::sync::CancellationToken::new();
+        match mocks::start(
+            &self.engine.handle(),
+            self.mock_port,
+            self.mock_routes_shared.clone(),
+            self.mock_log_tx.clone(),
+            token.clone(),
+        ) {
+            Ok(port) => {
+                self.mock_server = Some(token);
+                self.mock_running_port = Some(port);
+                self.mock_log.clear();
+                self.notice = Some(format!("mock server listening on http://127.0.0.1:{port}"));
+            }
+            Err(err) => self.notice = Some(err),
+        }
+    }
+
+    fn stop_mock_server(&mut self) {
+        if let Some(token) = self.mock_server.take() {
+            token.cancel();
+        }
+        self.mock_running_port = None;
+        self.notice = Some("mock server stopped".to_string());
+    }
+
+    fn drain_mock_log(&mut self) {
+        while let Ok(entry) = self.mock_log_rx.try_recv() {
+            self.mock_log.push_back(entry);
+            while self.mock_log.len() > mocks::MAX_LOG_ENTRIES {
+                self.mock_log.pop_front();
             }
         }
     }
@@ -2396,12 +2688,14 @@ impl eframe::App for Tongs {
         self.drain_runner();
         self.drain_introspection();
         self.drain_ws();
+        self.drain_mock_log();
         self.interpolated_vars = interp::vars_from(&self.workspace.environment);
         if self.in_flight
             || self.runner_running
             || self.oauth_pending
             || self.introspection_pending
             || self.ws_status == WsStatus::Connecting
+            || self.mock_server.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
