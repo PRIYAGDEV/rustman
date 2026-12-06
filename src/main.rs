@@ -85,6 +85,109 @@ fn headers_to_text(headers: &[(String, String)]) -> String {
         .join("\n")
 }
 
+/// Builds the job that will be sent. Every editable field is interpolated
+/// against the active environment first, so the engine only ever sees concrete
+/// values. Returns `None` when the URL resolves to nothing.
+fn build_job(
+    method: Method,
+    url: &str,
+    headers_text: &str,
+    body: &str,
+    auth: &Auth,
+    vars: &HashMap<String, String>,
+) -> Option<Job> {
+    let url = interp::interpolate(url.trim(), vars);
+    if url.is_empty() {
+        return None;
+    }
+
+    let headers = parse_header_lines(headers_text)
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                interp::interpolate(&key, vars),
+                interp::interpolate(&value, vars),
+            )
+        })
+        .collect();
+
+    let body = if body.trim().is_empty() {
+        None
+    } else {
+        Some(interp::interpolate(body, vars))
+    };
+
+    let auth = match auth {
+        Auth::None => Auth::None,
+        Auth::Bearer { token } => Auth::Bearer {
+            token: interp::interpolate(token, vars),
+        },
+        Auth::Basic { username, password } => Auth::Basic {
+            username: interp::interpolate(username, vars),
+            password: interp::interpolate(password, vars),
+        },
+        Auth::ApiKey {
+            key,
+            value,
+            location,
+        } => Auth::ApiKey {
+            key: interp::interpolate(key, vars),
+            value: interp::interpolate(value, vars),
+            location: *location,
+        },
+    };
+
+    Some(Job {
+        method,
+        url,
+        headers,
+        body,
+        auth,
+    })
+}
+
+/// Names written as `{{name}}` that the environment does not define, so a typo
+/// is reported instead of being sent literally.
+fn unresolved_vars(job: &Job, vars: &HashMap<String, String>) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut scan = |text: &str| {
+        let mut rest = text;
+        while let Some(start) = rest.find("{{") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find("}}") else { return };
+            let name = after[..end].trim();
+            if !name.is_empty() && !vars.contains_key(name) && !missing.iter().any(|s| s == name) {
+                missing.push(name.to_string());
+            }
+            rest = &after[end + 2..];
+        }
+    };
+
+    scan(&job.url);
+    for (key, value) in &job.headers {
+        scan(key);
+        scan(value);
+    }
+    if let Some(body) = &job.body {
+        scan(body);
+    }
+    match &job.auth {
+        Auth::None => {}
+        Auth::Bearer { token } => scan(token),
+        Auth::Basic { username, password } => {
+            scan(username);
+            scan(password);
+        }
+        Auth::ApiKey { key, value, .. } => {
+            scan(key);
+            scan(value);
+        }
+    }
+
+    missing.sort();
+    missing
+}
+
 /// Pretty-prints a JSON body, leaving anything else untouched.
 fn pretty_body(body: &str, content_type: Option<&str>) -> String {
     let looks_json = content_type
@@ -211,60 +314,31 @@ impl Rustman {
         }
     }
 
-    fn interpolate(&self, text: &str) -> String {
-        interp::interpolate(text, &self.interpolated_vars)
-    }
-
     fn send(&mut self) {
-        let url = self.interpolate(self.url.trim());
-        if url.is_empty() {
+        let Some(job) = build_job(
+            self.method,
+            &self.url,
+            &self.headers_text,
+            &self.body,
+            &self.auth,
+            &self.interpolated_vars,
+        ) else {
             return;
-        }
+        };
 
-        let headers = parse_header_lines(&self.headers_text)
-            .into_iter()
-            .map(|(key, value)| (self.interpolate(&key), self.interpolate(&value)))
-            .collect::<Vec<_>>();
-
-        let body = if self.body.trim().is_empty() {
+        let missing = unresolved_vars(&job, &self.interpolated_vars);
+        self.notice = if missing.is_empty() {
             None
         } else {
-            Some(self.interpolate(&self.body))
+            Some(format!("unresolved variable(s): {}", missing.join(", ")))
         };
 
-        let auth = match &self.auth {
-            Auth::None => Auth::None,
-            Auth::Bearer { token } => Auth::Bearer {
-                token: self.interpolate(token),
-            },
-            Auth::Basic { username, password } => Auth::Basic {
-                username: self.interpolate(username),
-                password: self.interpolate(password),
-            },
-            Auth::ApiKey {
-                key,
-                value,
-                location,
-            } => Auth::ApiKey {
-                key: self.interpolate(key),
-                value: self.interpolate(value),
-                location: *location,
-            },
-        };
-
-        let job = Job {
-            method: self.method,
-            url: url.clone(),
-            headers,
-            body,
-            auth,
-        };
-
+        let last_sent = (job.method, job.url.clone());
         match self.job_tx.send(job) {
             Ok(()) => {
                 self.in_flight = true;
                 self.error = None;
-                self.last_sent = Some((self.method, url));
+                self.last_sent = Some(last_sent);
             }
             Err(_) => self.error = Some("the http engine is no longer running".to_string()),
         }
@@ -548,19 +622,26 @@ impl Rustman {
                                     .num_columns(3)
                                     .striped(true)
                                     .show(ui, |ui| {
+                                        let mut changed = false;
                                         for var in env.vars.iter_mut() {
-                                            ui.checkbox(&mut var.enabled, "");
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut var.key)
-                                                    .hint_text("key")
-                                                    .desired_width(90.0),
-                                            );
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut var.value)
-                                                    .hint_text("value")
-                                                    .desired_width(110.0),
-                                            );
+                                            changed |= ui.checkbox(&mut var.enabled, "").changed();
+                                            changed |= ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut var.key)
+                                                        .hint_text("key")
+                                                        .desired_width(90.0),
+                                                )
+                                                .changed();
+                                            changed |= ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut var.value)
+                                                        .hint_text("value")
+                                                        .desired_width(110.0),
+                                                )
+                                                .changed();
                                             ui.end_row();
+                                        }
+                                        if changed {
                                             dirty = true;
                                         }
                                     });
@@ -1072,5 +1153,74 @@ mod tests {
         assert_eq!(loaded.headers_text, "Content-Type: application/json");
         assert_eq!(loaded.body, "{\"a\":1}");
         assert!(matches!(loaded.auth, Auth::Bearer { ref token } if token == "tok"));
+    }
+
+    fn vars() -> HashMap<String, String> {
+        HashMap::from([
+            ("base".to_string(), "https://httpbin.org".to_string()),
+            ("token".to_string(), "abc".to_string()),
+            ("user".to_string(), "priyag".to_string()),
+        ])
+    }
+
+    #[test]
+    fn interpolation_reaches_url_headers_and_body() {
+        let job = build_job(
+            Method::Get,
+            "{{base}}/get",
+            "Authorization: Bearer {{token}}",
+            "{\"t\":\"{{token}}\"}",
+            &Auth::None,
+            &vars(),
+        )
+        .expect("a job");
+
+        assert_eq!(job.url, "https://httpbin.org/get");
+        assert_eq!(
+            job.headers,
+            vec![("Authorization".to_string(), "Bearer abc".to_string())]
+        );
+        assert_eq!(job.body.as_deref(), Some("{\"t\":\"abc\"}"));
+    }
+
+    #[test]
+    fn auth_is_interpolated_before_sending() {
+        let auth = Auth::Basic {
+            username: "{{user}}".to_string(),
+            password: "{{token}}".to_string(),
+        };
+        let job = build_job(Method::Get, "{{base}}/x", "", "", &auth, &vars()).expect("a job");
+        assert_eq!(
+            job.auth,
+            Auth::Basic {
+                username: "priyag".to_string(),
+                password: "abc".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn empty_url_after_interpolation_sends_nothing() {
+        assert!(build_job(Method::Get, "   ", "", "", &Auth::None, &HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn unknown_variables_are_reported_and_left_verbatim() {
+        let vars = HashMap::new();
+        let job = build_job(
+            Method::Get,
+            "{{base}}/x",
+            "X-Thing: {{nope}}",
+            "",
+            &Auth::None,
+            &vars,
+        )
+        .expect("a job");
+
+        assert_eq!(job.url, "{{base}}/x");
+        assert_eq!(
+            unresolved_vars(&job, &vars),
+            vec!["base".to_string(), "nope".to_string()]
+        );
     }
 }
