@@ -21,6 +21,8 @@ rfd = "0.15"
 csv = "1"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+openapiv3 = "2"
+serde_yaml = "0.9"
 # default-fancy uses the pure-Rust regex engine, so no oniguruma C build is needed.
 syntect = { version = "5", default-features = false, features = [
     "default-fancy",

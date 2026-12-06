@@ -19,6 +19,7 @@ use tongs::model::{
     ResponseData, SavedRequest,
 };
 use tongs::oauth;
+use tongs::openapi;
 use tongs::scripts::{self, TestResult};
 use tongs::runner::{self, LastRun, RunRow, RunnerEvent};
 use tongs::store::{self, Workspace};
@@ -629,6 +630,7 @@ impl Tongs {
         let mut workspace = std::mem::take(&mut self.workspace);
         let mut actions: Vec<Action> = Vec::new();
         let mut dirty = false;
+        let mut import_openapi = false;
 
         egui::SidePanel::left("sidebar")
             .default_width(300.0)
@@ -755,13 +757,22 @@ impl Tongs {
 
                         ui.add_space(4.0);
                         ui.separator();
-                        if ui
-                            .button("Import cURL")
-                            .on_hover_text("Paste a curl command and turn it into a request")
-                            .clicked()
-                        {
-                            self.curl_open = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("Import cURL")
+                                .on_hover_text("Paste a curl command and turn it into a request")
+                                .clicked()
+                            {
+                                self.curl_open = true;
+                            }
+                            if ui
+                                .button("Import OpenAPI")
+                                .on_hover_text("Generate requests from an OpenAPI 3 document")
+                                .clicked()
+                            {
+                                import_openapi = true;
+                            }
+                        });
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new("Import Postman collection").weak());
                         ui.horizontal(|ui| {
@@ -854,6 +865,10 @@ impl Tongs {
 
         self.workspace = workspace;
         self.dirty |= dirty;
+
+        if import_openapi {
+            self.import_openapi();
+        }
 
         for action in actions {
             match action {
@@ -1118,6 +1133,47 @@ impl Tongs {
             self.import_curl();
         } else if !open {
             self.curl_open = false;
+        }
+    }
+
+    /// Picks an OpenAPI document and appends one collection per tag.
+    fn import_openapi(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("OpenAPI documents", &["json", "yaml", "yml"])
+            .pick_file();
+
+        let Some(path) = picked else {
+            return;
+        };
+
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.notice = Some(format!("cannot read {}: {err}", path.display()));
+                return;
+            }
+        };
+
+        let yaml = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.eq_ignore_ascii_case("yaml") || value.eq_ignore_ascii_case("yml"))
+            .unwrap_or(false);
+
+        match openapi::parse_document(&text, yaml) {
+            Ok(document) => {
+                let mut collections = openapi::to_collections(&document);
+                let summary = openapi::summary(&collections);
+                if collections.is_empty() {
+                    self.notice = Some("that document has no operations to import".to_string());
+                    return;
+                }
+
+                self.workspace.collections.append(&mut collections);
+                self.dirty = true;
+                self.notice = Some(summary);
+            }
+            Err(err) => self.notice = Some(format!("OpenAPI import failed: {err}")),
         }
     }
 
