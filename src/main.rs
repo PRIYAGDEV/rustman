@@ -1017,6 +1017,43 @@ impl Tongs {
         }
     }
 
+    /// Opens a picker for a CSV or JSON data file and loads its rows.
+    fn pick_runner_data(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Data files", &["csv", "json"])
+            .pick_file();
+
+        let Some(path) = picked else {
+            return;
+        };
+
+        match runner::parse_data(&path) {
+            Ok(rows) => {
+                if rows.is_empty() {
+                    self.runner_data_error =
+                        Some("that file has no rows to run".to_string());
+                    self.runner_data.clear();
+                    self.runner_data_path = Some(path.display().to_string());
+                    return;
+                }
+
+                self.runner_iterations = rows.len() as u32;
+                self.runner_data_error = None;
+                self.runner_data = rows;
+                self.runner_data_path = Some(path.display().to_string());
+                self.notice = Some(format!(
+                    "loaded {} data row(s) — one iteration each",
+                    self.runner_data.len()
+                ));
+            }
+            Err(err) => {
+                self.runner_data_error = Some(err);
+                self.runner_data.clear();
+                self.runner_data_path = Some(path.display().to_string());
+            }
+        }
+    }
+
     /// Starts the run configured in the modal.
     fn start_runner(&mut self) {
         let Some(index) = self.runner_collection else {
@@ -1105,6 +1142,8 @@ impl Tongs {
         let mut open = true;
         let mut start = false;
         let mut stop = false;
+        let mut pick_data = false;
+        let mut remove_data = false;
 
         egui::Window::new("Collection runner")
             .open(&mut open)
@@ -1138,6 +1177,42 @@ impl Tongs {
                             .suffix(" ms"),
                     );
                 });
+
+                ui.horizontal(|ui| {
+                    ui.label("Data file");
+                    if ui
+                        .add_enabled(!self.runner_running, egui::Button::new("Choose\u{2026}"))
+                        .on_hover_text("CSV with a header row, or a JSON array of objects")
+                        .clicked()
+                    {
+                        pick_data = true;
+                    }
+
+                    if self.runner_data_path.is_some() {
+                        if ui
+                            .add_enabled(!self.runner_running, egui::Button::new("Remove"))
+                            .clicked()
+                        {
+                            remove_data = true;
+                        }
+                    }
+
+                    if self.runner_data.is_empty() {
+                        ui.label(egui::RichText::new("none — one iteration per row").weak());
+                    } else {
+                        ui.label(format!("{} rows", self.runner_data.len()));
+                    }
+                });
+
+                if let Some(path) = &self.runner_data_path {
+                    ui.label(egui::RichText::new(path).monospace().weak());
+                }
+                if let Some(error) = &self.runner_data_error {
+                    ui.label(
+                        egui::RichText::new(error)
+                            .color(egui::Color32::from_rgb(0xd9, 0x30, 0x25)),
+                    );
+                }
 
                 ui.horizontal(|ui| {
                     if self.runner_running {
@@ -1240,6 +1315,14 @@ impl Tongs {
         }
         if stop {
             self.stop_runner();
+        }
+        if pick_data {
+            self.pick_runner_data();
+        }
+        if remove_data {
+            self.runner_data.clear();
+            self.runner_data_path = None;
+            self.runner_data_error = None;
         }
         if !open {
             self.runner_open = false;

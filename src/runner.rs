@@ -91,6 +91,90 @@ pub fn iteration_vars(
     vars
 }
 
+/// Reads a CSV or JSON data file into one variable map per iteration.
+pub fn parse_data(path: &std::path::Path) -> Result<Vec<HashMap<String, String>>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match extension.as_str() {
+        "csv" => parse_csv(&text),
+        "json" => parse_json(&text),
+        other => Err(format!(
+            "unsupported data file type `{other}` — use .csv or .json"
+        )),
+    }
+}
+
+/// First row is the header, every following row one iteration.
+pub fn parse_csv(text: &str) -> Result<Vec<HashMap<String, String>>, String> {
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .trim(csv::Trim::All)
+        .from_reader(text.as_bytes());
+
+    let headers = reader
+        .headers()
+        .map_err(|err| format!("cannot read the CSV header: {err}"))?
+        .iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+    if headers.is_empty() {
+        return Err("the CSV file has no header row".to_string());
+    }
+
+    let mut rows = Vec::new();
+    for record in reader.records() {
+        let record = record.map_err(|err| format!("cannot read a CSV row: {err}"))?;
+        let mut row = HashMap::new();
+        for (index, header) in headers.iter().enumerate() {
+            row.insert(
+                header.clone(),
+                record.get(index).unwrap_or_default().to_string(),
+            );
+        }
+        rows.push(row);
+    }
+
+    Ok(rows)
+}
+
+/// An array of objects; one object per iteration.
+pub fn parse_json(text: &str) -> Result<Vec<HashMap<String, String>>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|err| format!("data file is not JSON: {err}"))?;
+
+    let array = value
+        .as_array()
+        .ok_or_else(|| "the JSON data file must be an array of objects".to_string())?;
+
+    let mut rows = Vec::new();
+    for (index, entry) in array.iter().enumerate() {
+        let object = entry
+            .as_object()
+            .ok_or_else(|| format!("entry {index} is not an object"))?;
+
+        let mut row = HashMap::new();
+        for (key, value) in object {
+            let text = match value {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            row.insert(key.clone(), text);
+        }
+        rows.push(row);
+    }
+
+    Ok(rows)
+}
+
 /// Runs a collection on the engine runtime, sending one event per request.
 pub fn spawn(
     engine: &Engine,
@@ -381,6 +465,68 @@ mod tests {
         let json = serde_json::to_string(&run).expect("serialize");
         let back: LastRun = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, run);
+    }
+
+    #[test]
+    fn csv_header_names_become_the_variables() {
+        let rows = parse_csv("host,id\ncsv.test,1\ncsv.test,2\n").expect("parse");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("host").map(String::as_str), Some("csv.test"));
+        assert_eq!(rows[1].get("id").map(String::as_str), Some("2"));
+    }
+
+    #[test]
+    fn csv_tolerates_short_rows_and_rejects_empty_files() {
+        let rows = parse_csv("a,b\n1\n").expect("parse");
+        assert_eq!(rows[0].get("b").map(String::as_str), Some(""));
+
+        assert!(parse_csv("").is_err());
+    }
+
+    #[test]
+    fn json_arrays_become_one_map_per_object() {
+        let rows = parse_json(r#"[{"host":"a.test","port":8080},{"host":"b.test","ok":true}]"#)
+            .expect("parse");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("port").map(String::as_str), Some("8080"));
+        assert_eq!(rows[1].get("ok").map(String::as_str), Some("true"));
+    }
+
+    #[test]
+    fn json_data_must_be_an_array_of_objects() {
+        assert!(parse_json(r#"{"host":"a.test"}"#).is_err());
+        assert!(parse_json(r#"[1,2]"#).is_err());
+        assert!(parse_json("not json").is_err());
+    }
+
+    #[test]
+    fn data_files_are_dispatched_by_extension() {
+        let dir = std::env::temp_dir().join(format!("tongs-data-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let csv_path = dir.join("rows.csv");
+        std::fs::write(&csv_path, "host\na.test\n").unwrap();
+        assert_eq!(
+            parse_data(&csv_path).unwrap()[0]
+                .get("host")
+                .map(String::as_str),
+            Some("a.test")
+        );
+
+        let json_path = dir.join("rows.json");
+        std::fs::write(&json_path, r#"[{"host":"a.test"}]"#).unwrap();
+        assert_eq!(
+            parse_data(&json_path).unwrap()[0]
+                .get("host")
+                .map(String::as_str),
+            Some("a.test")
+        );
+
+        let txt_path = dir.join("rows.txt");
+        std::fs::write(&txt_path, "host\na.test\n").unwrap();
+        assert!(parse_data(&txt_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
