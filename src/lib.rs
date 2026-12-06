@@ -14,3 +14,4 @@ pub mod postman;
 pub mod runner;
 pub mod scripts;
 pub mod store;
+pub mod ws;

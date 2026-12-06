@@ -22,6 +22,7 @@ use tongs::oauth;
 use tongs::scripts::{self, TestResult};
 use tongs::runner::{self, LastRun, RunRow, RunnerEvent};
 use tongs::store::{self, Workspace};
+use tongs::ws::{self, LogLine, WsCommand, WsEvent, WsStatus};
 use tongs::{highlight, interp, postman};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ enum RequestTab {
     Body,
     Auth,
     GraphQl,
+    Ws,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,6 +212,12 @@ struct Tongs {
     curl_text: String,
 
     kind: RequestKind,
+    ws_commands: Option<tokio::sync::mpsc::UnboundedSender<WsCommand>>,
+    ws_tx: Sender<WsEvent>,
+    ws_rx: Receiver<WsEvent>,
+    ws_log: std::collections::VecDeque<LogLine>,
+    ws_status: WsStatus,
+    ws_input: String,
     graphql_query: String,
     graphql_variables: String,
     introspection: Option<Result<String, String>>,
@@ -258,6 +266,7 @@ impl Tongs {
         let (oauth_tx, oauth_rx) = channel();
         let (runner_tx, runner_rx) = channel();
         let (introspection_tx, introspection_rx) = channel();
+        let (ws_tx, ws_rx) = channel();
         let last_run: LastRun = store::load_document(store::LAST_RUN_FILE);
         Self {
             workspace: Workspace::load(),
@@ -278,6 +287,12 @@ impl Tongs {
             curl_open: false,
             curl_text: String::new(),
             kind: RequestKind::Http,
+            ws_commands: None,
+            ws_tx,
+            ws_rx,
+            ws_log: std::collections::VecDeque::new(),
+            ws_status: WsStatus::Disconnected,
+            ws_input: String::new(),
             graphql_query: String::new(),
             graphql_variables: String::new(),
             introspection: None,
@@ -575,14 +590,35 @@ impl Tongs {
 
                 let submitted =
                     url_edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let can_send = !self.in_flight && !self.url.trim().is_empty();
-                let label = if self.in_flight { "Sending…" } else { "Send" };
+                let ws_mode = self.kind == RequestKind::WebSocket;
+                let connected = self.ws_status == WsStatus::Connected;
+                let can_send = !self.url.trim().is_empty()
+                    && (ws_mode || !self.in_flight);
+                let label = if ws_mode {
+                    if connected {
+                        "Disconnect"
+                    } else {
+                        "Connect"
+                    }
+                } else if self.in_flight {
+                    "Sending\u{2026}"
+                } else {
+                    "Send"
+                };
                 let clicked = ui
                     .add_enabled(can_send, egui::Button::new(label))
                     .clicked();
 
                 if (clicked || submitted) && can_send {
-                    self.send();
+                    if ws_mode {
+                        if connected {
+                            self.ws_disconnect();
+                        } else {
+                            self.ws_connect();
+                        }
+                    } else {
+                        self.send();
+                    }
                 }
             });
             ui.add_space(4.0);
@@ -904,7 +940,8 @@ impl Tongs {
                         self.graphql_variables = loaded.graphql_variables;
                         self.tab = match loaded.kind {
                             RequestKind::GraphQl => RequestTab::GraphQl,
-                            _ => self.tab,
+                            RequestKind::WebSocket => RequestTab::Ws,
+                            RequestKind::Http => self.tab,
                         };
                         self.selected = Some((collection_index, request_index));
                     }
@@ -1429,11 +1466,13 @@ impl Tongs {
                 (RequestTab::Body, "Body"),
                 (RequestTab::Auth, "Auth"),
                 (RequestTab::GraphQl, "GraphQL"),
+                (RequestTab::Ws, "WS"),
             ] {
                 if ui.selectable_label(self.tab == tab, label).clicked() {
                     self.tab = tab;
                     self.kind = match tab {
                         RequestTab::GraphQl => RequestKind::GraphQl,
+                        RequestTab::Ws => RequestKind::WebSocket,
                         _ => RequestKind::Http,
                     };
                 }
@@ -1492,6 +1531,15 @@ impl Tongs {
             }
             RequestTab::Auth => self.auth_editor(ui),
             RequestTab::GraphQl => self.graphql_editor(ui),
+            RequestTab::Ws => {
+                ui.label(
+                    egui::RichText::new(
+                        "Put a ws:// or wss:// URL in the address bar, then press Connect. \
+                         Ping frames are answered automatically.",
+                    )
+                    .weak(),
+                );
+            }
         }
     }
 
@@ -2039,6 +2087,161 @@ impl Tongs {
         }
     }
 
+    fn ws_connect(&mut self) {
+        match ws::connect(
+            &self.engine.handle(),
+            self.url.trim().to_string(),
+            self.ws_tx.clone(),
+        ) {
+            Ok(commands) => {
+                self.ws_commands = Some(commands);
+                self.ws_status = WsStatus::Connecting;
+                self.ws_log.clear();
+                self.error = None;
+            }
+            Err(err) => {
+                self.ws_status = WsStatus::Disconnected;
+                self.error = Some(err);
+            }
+        }
+    }
+
+    fn ws_disconnect(&mut self) {
+        if let Some(commands) = &self.ws_commands {
+            let _ = commands.send(WsCommand::Close);
+        }
+        self.ws_commands = None;
+        self.ws_status = WsStatus::Disconnected;
+    }
+
+    fn ws_send(&mut self) {
+        let text = self.ws_input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+
+        let Some(commands) = &self.ws_commands else {
+            return;
+        };
+
+        if commands.send(WsCommand::Text(text.clone())).is_ok() {
+            ws::push_log(
+                &mut self.ws_log,
+                LogLine {
+                    text,
+                    outgoing: true,
+                },
+            );
+            self.ws_input.clear();
+        }
+    }
+
+    fn drain_ws(&mut self) {
+        while let Ok(event) = self.ws_rx.try_recv() {
+            match event {
+                WsEvent::Connected => self.ws_status = WsStatus::Connected,
+                WsEvent::Message { text, outgoing } => {
+                    ws::push_log(&mut self.ws_log, LogLine { text, outgoing })
+                }
+                WsEvent::Closed(reason) => {
+                    self.ws_status = WsStatus::Disconnected;
+                    self.ws_commands = None;
+                    if !reason.is_empty() {
+                        ws::push_log(
+                            &mut self.ws_log,
+                            LogLine {
+                                text: format!("closed: {reason}"),
+                                outgoing: false,
+                            },
+                        );
+                    }
+                }
+                WsEvent::Error(err) => {
+                    self.ws_status = WsStatus::Disconnected;
+                    self.ws_commands = None;
+                    self.error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn ws_panel(&mut self, ui: &mut egui::Ui) {
+        let mut disconnect = false;
+        let mut send = false;
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let (color, label) = match self.ws_status {
+                WsStatus::Connected => (egui::Color32::from_rgb(0x2e, 0xa0, 0x43), "connected"),
+                WsStatus::Connecting => (egui::Color32::from_rgb(0xd9, 0x8a, 0x00), "connecting"),
+                WsStatus::Disconnected => (egui::Color32::from_rgb(0xd9, 0x30, 0x25), "disconnected"),
+            };
+            ui.label(egui::RichText::new("\u{25cf}").color(color));
+            ui.label(egui::RichText::new(label).color(color));
+            ui.label(
+                egui::RichText::new(format!("· {} messages", self.ws_log.len())).weak(),
+            );
+            if self.ws_status == WsStatus::Connected
+                && ui.button("Disconnect").clicked()
+            {
+                disconnect = true;
+            }
+        });
+
+        let log_height = (ui.available_height() - 36.0).max(60.0);
+        egui::ScrollArea::vertical()
+            .id_salt("ws_log")
+            .stick_to_bottom(true)
+            .max_height(log_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.ws_log.is_empty() {
+                    ui.label(egui::RichText::new("No messages yet.").weak());
+                }
+                for line in &self.ws_log {
+                    let (prefix, color) = if line.outgoing {
+                        (
+                            "\u{2192}",
+                            egui::Color32::from_rgb(0x1a, 0x73, 0xe8),
+                        )
+                    } else {
+                        ("\u{2190}", ui.visuals().text_color())
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("{prefix} {}", line.text))
+                            .monospace()
+                            .color(color),
+                    );
+                }
+            });
+
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.ws_input)
+                    .hint_text("message to send")
+                    .desired_width((ui.available_width() - 80.0).max(120.0)),
+            );
+            let submitted =
+                edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+
+            let connected = self.ws_status == WsStatus::Connected;
+            if ui
+                .add_enabled(connected, egui::Button::new("Send"))
+                .clicked()
+                || (submitted && connected)
+            {
+                send = true;
+            }
+        });
+
+        if send {
+            self.ws_send();
+        }
+        if disconnect {
+            self.ws_disconnect();
+        }
+    }
+
     fn response_pane(&mut self, ui: &mut egui::Ui) {
         let mut export = false;
         ui.horizontal(|ui| {
@@ -2052,6 +2255,11 @@ impl Tongs {
         });
         if export {
             self.export_curl();
+        }
+
+        if self.kind == RequestKind::WebSocket {
+            self.ws_panel(ui);
+            return;
         }
 
         if let Some(error) = &self.error {
@@ -2131,8 +2339,14 @@ impl eframe::App for Tongs {
         self.drain_oauth();
         self.drain_runner();
         self.drain_introspection();
+        self.drain_ws();
         self.interpolated_vars = interp::vars_from(&self.workspace.environment);
-        if self.in_flight || self.runner_running || self.oauth_pending {
+        if self.in_flight
+            || self.runner_running
+            || self.oauth_pending
+            || self.introspection_pending
+            || self.ws_status == WsStatus::Connecting
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
