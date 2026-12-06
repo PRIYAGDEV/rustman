@@ -119,6 +119,16 @@ impl Auth {
     }
 }
 
+/// How a saved request is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    #[default]
+    Http,
+    GraphQl,
+    WebSocket,
+}
+
 /// A request stored inside a collection.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SavedRequest {
@@ -141,6 +151,15 @@ pub struct SavedRequest {
     /// JavaScript run once the response arrives.
     #[serde(default)]
     pub post_response_script: String,
+    /// HTTP, GraphQL or WebSocket.
+    #[serde(default)]
+    pub kind: RequestKind,
+    /// The GraphQL document.
+    #[serde(default)]
+    pub graphql_query: String,
+    /// The GraphQL variables object, as JSON text.
+    #[serde(default)]
+    pub graphql_variables: String,
 }
 
 /// A named group of saved requests.

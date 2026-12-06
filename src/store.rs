@@ -219,6 +219,9 @@ mod tests {
                 insecure: true,
                 pre_request_script: "pm.variables.set('a', '1');".to_string(),
                 post_response_script: String::new(),
+                kind: crate::model::RequestKind::GraphQl,
+                graphql_query: "query { viewer { login } }".to_string(),
+                graphql_variables: "{\"id\":1}".to_string(),
             }],
         });
         ws.environment = Environment {
@@ -287,6 +290,9 @@ mod tests {
         assert!(req.insecure);
         assert_eq!(req.pre_request_script, "pm.variables.set('a', '1');");
         assert!(req.post_response_script.is_empty());
+        assert_eq!(req.kind, crate::model::RequestKind::GraphQl);
+        assert_eq!(req.graphql_query, "query { viewer { login } }");
+        assert_eq!(req.graphql_variables, "{\"id\":1}");
 
         // Environment.
         assert_eq!(loaded.environment.name, "dev");

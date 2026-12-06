@@ -4,6 +4,7 @@
 //! interpolation, import, highlighting) can be unit-tested without a display.
 
 pub mod curl;
+pub mod graphql;
 pub mod highlight;
 pub mod http;
 pub mod interp;

@@ -164,6 +164,9 @@ fn parse_request(item: &Map<String, Value>) -> Option<SavedRequest> {
         insecure: false,
         pre_request_script: String::new(),
         post_response_script: String::new(),
+        kind: Default::default(),
+        graphql_query: String::new(),
+        graphql_variables: String::new(),
     })
 }
 

@@ -12,9 +12,11 @@ use std::time::Duration;
 use eframe::egui;
 use tongs::curl;
 use tongs::http::{spawn_engine, Engine};
+use tongs::graphql;
+use tongs::http::execute;
 use tongs::model::{
-    new_id, ApiKeyLocation, Auth, Collection, EnvVar, GrantType, Job, Method, Reply, ResponseData,
-    SavedRequest,
+    new_id, ApiKeyLocation, Auth, Collection, EnvVar, GrantType, Job, Method, Reply, RequestKind,
+    ResponseData, SavedRequest,
 };
 use tongs::oauth;
 use tongs::scripts::{self, TestResult};
@@ -27,6 +29,7 @@ enum RequestTab {
     Headers,
     Body,
     Auth,
+    GraphQl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,6 +134,9 @@ struct LoadedRequest {
     insecure: bool,
     pre_request_script: String,
     post_response_script: String,
+    kind: RequestKind,
+    graphql_query: String,
+    graphql_variables: String,
 }
 
 /// Maps one saved request onto the editor fields, so the click handler stays a
@@ -146,6 +152,9 @@ fn load_request(request: &SavedRequest) -> LoadedRequest {
         insecure: request.insecure,
         pre_request_script: request.pre_request_script.clone(),
         post_response_script: request.post_response_script.clone(),
+        kind: request.kind,
+        graphql_query: request.graphql_query.clone(),
+        graphql_variables: request.graphql_variables.clone(),
     }
 }
 
@@ -200,6 +209,14 @@ struct Tongs {
     curl_open: bool,
     curl_text: String,
 
+    kind: RequestKind,
+    graphql_query: String,
+    graphql_variables: String,
+    introspection: Option<Result<String, String>>,
+    introspection_pending: bool,
+    introspection_tx: Sender<Result<String, String>>,
+    introspection_rx: Receiver<Result<String, String>>,
+
     runner_open: bool,
     runner_collection: Option<usize>,
     runner_iterations: u32,
@@ -240,6 +257,7 @@ impl Tongs {
     fn new(engine: Engine, reply_rx: Receiver<Reply>) -> Self {
         let (oauth_tx, oauth_rx) = channel();
         let (runner_tx, runner_rx) = channel();
+        let (introspection_tx, introspection_rx) = channel();
         let last_run: LastRun = store::load_document(store::LAST_RUN_FILE);
         Self {
             workspace: Workspace::load(),
@@ -259,6 +277,13 @@ impl Tongs {
             notice: None,
             curl_open: false,
             curl_text: String::new(),
+            kind: RequestKind::Http,
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
+            introspection: None,
+            introspection_pending: false,
+            introspection_tx,
+            introspection_rx,
             runner_open: false,
             runner_collection: None,
             runner_iterations: 1,
@@ -346,7 +371,7 @@ impl Tongs {
             return;
         }
 
-        let headers = raw_headers
+        let mut headers = raw_headers
             .into_iter()
             .map(|(key, value)| {
                 (
@@ -356,14 +381,38 @@ impl Tongs {
             })
             .collect::<Vec<_>>();
 
-        let body = if self.body.trim().is_empty() {
-            None
+        let body = match self.kind {
+            RequestKind::GraphQl => {
+                let query = interp::interpolate(&self.graphql_query, &vars);
+                let variables = interp::interpolate(&self.graphql_variables, &vars);
+                match graphql::body(&query, &variables) {
+                    Ok(body) => {
+                        graphql::ensure_content_type(&mut headers);
+                        Some(body)
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("GraphQL: {err}"));
+                        return;
+                    }
+                }
+            }
+            _ => {
+                if self.body.trim().is_empty() {
+                    None
+                } else {
+                    Some(interp::interpolate(&self.body, &vars))
+                }
+            }
+        };
+
+        let method = if self.kind == RequestKind::GraphQl {
+            Method::Post
         } else {
-            Some(interp::interpolate(&self.body, &vars))
+            self.method
         };
 
         let job = Job {
-            method: self.method,
+            method,
             url,
             headers,
             body,
@@ -410,6 +459,9 @@ impl Tongs {
         request.insecure = self.insecure;
         request.pre_request_script = self.pre_script.clone();
         request.post_response_script = self.post_script.clone();
+        request.kind = self.kind;
+        request.graphql_query = self.graphql_query.clone();
+        request.graphql_variables = self.graphql_variables.clone();
 
         self.dirty = true;
         self.notice = Some("saved".to_string());
@@ -495,6 +547,7 @@ impl Tongs {
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
 
+                ui.add_enabled_ui(self.kind == RequestKind::Http, |ui| {
                 egui::ComboBox::from_id_salt("method_dropdown")
                     .selected_text(
                         egui::RichText::new(self.method.as_str())
@@ -511,6 +564,7 @@ impl Tongs {
                             );
                         }
                     });
+                });
 
                 let url_edit = ui.add(
                     egui::TextEdit::singleline(&mut self.url)
@@ -804,6 +858,9 @@ impl Tongs {
                             insecure: self.insecure,
                             pre_request_script: self.pre_script.clone(),
                             post_response_script: self.post_script.clone(),
+                            kind: self.kind,
+                            graphql_query: self.graphql_query.clone(),
+                            graphql_variables: self.graphql_variables.clone(),
                         };
                         collection.requests.push(request);
                         let index = collection.requests.len() - 1;
@@ -842,6 +899,13 @@ impl Tongs {
                         self.insecure = loaded.insecure;
                         self.pre_script = loaded.pre_request_script;
                         self.post_script = loaded.post_response_script;
+                        self.kind = loaded.kind;
+                        self.graphql_query = loaded.graphql_query;
+                        self.graphql_variables = loaded.graphql_variables;
+                        self.tab = match loaded.kind {
+                            RequestKind::GraphQl => RequestTab::GraphQl,
+                            _ => self.tab,
+                        };
                         self.selected = Some((collection_index, request_index));
                     }
                 }
@@ -914,6 +978,9 @@ impl Tongs {
             insecure: parsed.insecure,
             pre_request_script: self.pre_script.clone(),
             post_response_script: self.post_script.clone(),
+            kind: self.kind,
+            graphql_query: self.graphql_query.clone(),
+            graphql_variables: self.graphql_variables.clone(),
         };
 
         let collection_index = match self
@@ -1361,9 +1428,14 @@ impl Tongs {
                 (RequestTab::Headers, "Headers"),
                 (RequestTab::Body, "Body"),
                 (RequestTab::Auth, "Auth"),
+                (RequestTab::GraphQl, "GraphQL"),
             ] {
                 if ui.selectable_label(self.tab == tab, label).clicked() {
                     self.tab = tab;
+                    self.kind = match tab {
+                        RequestTab::GraphQl => RequestKind::GraphQl,
+                        _ => RequestKind::Http,
+                    };
                 }
             }
             if self.selected.is_some() {
@@ -1419,6 +1491,7 @@ impl Tongs {
                 );
             }
             RequestTab::Auth => self.auth_editor(ui),
+            RequestTab::GraphQl => self.graphql_editor(ui),
         }
     }
 
@@ -1832,6 +1905,140 @@ impl Tongs {
             });
     }
 
+    fn graphql_editor(&mut self, ui: &mut egui::Ui) {
+        let mut introspect = false;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("POST · application/json (locked while this tab is open)")
+                    .weak(),
+            );
+            if ui
+                .add_enabled(
+                    !self.introspection_pending && !self.url.trim().is_empty(),
+                    egui::Button::new("Introspect"),
+                )
+                .clicked()
+            {
+                introspect = true;
+            }
+            if self.introspection_pending {
+                ui.spinner();
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Query").weak());
+        let mut query_layouter = |ui: &egui::Ui, text: &str, _wrap: f32| {
+            let job = highlight::layout_job_for(ui, text, "GraphQL", &["graphql"]);
+            ui.fonts(|fonts| fonts.layout_job(job))
+        };
+        ui.add(
+            egui::TextEdit::multiline(&mut self.graphql_query)
+                .code_editor()
+                .desired_rows(10)
+                .desired_width(f32::INFINITY)
+                .layouter(&mut query_layouter)
+                .hint_text("query Viewer { viewer { login } }"),
+        );
+
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Variables (JSON)").weak());
+        let mut variables_layouter = |ui: &egui::Ui, text: &str, _wrap: f32| {
+            let job = highlight::layout_job_for(ui, text, "JSON", &["json"]);
+            ui.fonts(|fonts| fonts.layout_job(job))
+        };
+        ui.add(
+            egui::TextEdit::multiline(&mut self.graphql_variables)
+                .code_editor()
+                .desired_rows(5)
+                .desired_width(f32::INFINITY)
+                .layouter(&mut variables_layouter)
+                .hint_text("{ \"id\": 1 }"),
+        );
+
+        if let Some(result) = &self.introspection {
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new("Introspection result")
+                .default_open(true)
+                .show(ui, |ui| {
+                    match result {
+                        Ok(body) => {
+                            let job = highlight::layout_job_for(ui, body, "JSON", &["json"]);
+                            ui.add(
+                                egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                        }
+                        Err(err) => {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .color(egui::Color32::from_rgb(0xd9, 0x30, 0x25)),
+                            );
+                        }
+                    }
+                });
+        }
+
+        if introspect {
+            self.introspect_graphql();
+        }
+    }
+
+    /// Sends the introspection query to the current URL.
+    fn introspect_graphql(&mut self) {
+        let vars = self.vars();
+        let url = interp::interpolate(self.url.trim(), &vars);
+        if url.is_empty() {
+            self.notice = Some("set a URL before introspecting".to_string());
+            return;
+        }
+
+        let mut headers = parse_header_lines(&self.headers_text)
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    interp::interpolate(&key, &vars),
+                    interp::interpolate(&value, &vars),
+                )
+            })
+            .collect::<Vec<_>>();
+        graphql::ensure_content_type(&mut headers);
+
+        let body = graphql::body(graphql::INTROSPECTION_QUERY, "").unwrap_or_default();
+        let job = Job {
+            method: Method::Post,
+            url,
+            headers,
+            body: Some(body),
+            auth: interp::auth(&self.auth, &vars),
+            timeout_secs: self.timeout_secs,
+            insecure: self.insecure,
+        };
+
+        let client = self.engine.client(self.insecure);
+        let tx = self.introspection_tx.clone();
+        self.introspection_pending = true;
+        self.introspection = None;
+
+        self.engine.handle().spawn(async move {
+            let started = std::time::Instant::now();
+            let result = execute(&client, &job, started)
+                .await
+                .map(|data| data.body);
+            let _ = tx.send(result);
+        });
+    }
+
+    fn drain_introspection(&mut self) {
+        while let Ok(result) = self.introspection_rx.try_recv() {
+            self.introspection_pending = false;
+                self.introspection = Some(match result {
+                Ok(body) => Ok(pretty_body(&body, None)),
+                Err(err) => Err(err),
+            });
+        }
+    }
+
     fn response_pane(&mut self, ui: &mut egui::Ui) {
         let mut export = false;
         ui.horizontal(|ui| {
@@ -1923,6 +2130,7 @@ impl eframe::App for Tongs {
         self.drain_replies();
         self.drain_oauth();
         self.drain_runner();
+        self.drain_introspection();
         self.interpolated_vars = interp::vars_from(&self.workspace.environment);
         if self.in_flight || self.runner_running || self.oauth_pending {
             ctx.request_repaint_after(Duration::from_millis(50));
