@@ -1,0 +1,168 @@
+//! Shared types: the persisted document model and the runtime request/reply
+//! messages that cross the UI <-> http-thread boundary.
+
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// HTTP methods offered in the top bar and stored with saved requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Method {
+    #[default]
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl Method {
+    pub const ALL: [Method; 5] = [
+        Method::Get,
+        Method::Post,
+        Method::Put,
+        Method::Patch,
+        Method::Delete,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+        }
+    }
+
+    pub fn to_reqwest(self) -> reqwest::Method {
+        match self {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+            Method::Put => reqwest::Method::PUT,
+            Method::Patch => reqwest::Method::PATCH,
+            Method::Delete => reqwest::Method::DELETE,
+        }
+    }
+}
+
+/// Where an API-key credential is injected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyLocation {
+    #[default]
+    Header,
+    Query,
+}
+
+/// Authentication attached to a saved request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Auth {
+    #[default]
+    None,
+    Bearer {
+        token: String,
+    },
+    Basic {
+        username: String,
+        password: String,
+    },
+    ApiKey {
+        key: String,
+        value: String,
+        location: ApiKeyLocation,
+    },
+}
+
+/// A request stored inside a collection.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SavedRequest {
+    pub id: String,
+    pub name: String,
+    pub method: Method,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub auth: Auth,
+}
+
+/// A named group of saved requests.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Collection {
+    pub id: String,
+    pub name: String,
+    pub requests: Vec<SavedRequest>,
+}
+
+/// One `{{key}}` value in the active environment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EnvVar {
+    pub key: String,
+    pub value: String,
+    pub enabled: bool,
+}
+
+impl Default for EnvVar {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            value: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// The single active environment (v1 keeps one; the type is ready for more).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Environment {
+    pub name: String,
+    pub vars: Vec<EnvVar>,
+}
+
+/// One entry of the last-100 request history.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    /// Unix seconds.
+    pub timestamp: u64,
+    pub method: Method,
+    pub url: String,
+    pub status: Option<u16>,
+}
+
+/// One request handed from the UI thread to the http thread.
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub method: Method,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    pub auth: Auth,
+}
+
+/// One result handed from the http thread back to the UI.
+pub struct Reply {
+    pub result: Result<ResponseData, String>,
+}
+
+/// A finished response, owned by the UI thread.
+pub struct ResponseData {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub elapsed: Duration,
+}
+
+/// Generates a short unique id for new collections and requests.
+pub fn new_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{nanos:x}-{seq:x}")
+}

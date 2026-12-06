@@ -1,0 +1,11 @@
+//! Rustman — a native Rust HTTP client.
+//!
+//! The crate is a library plus a thin binary so the individual pieces (storage,
+//! interpolation, import, highlighting) can be unit-tested without a display.
+
+pub mod highlight;
+pub mod http;
+pub mod interp;
+pub mod model;
+pub mod postman;
+pub mod store;
