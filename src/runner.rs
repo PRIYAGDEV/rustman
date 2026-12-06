@@ -234,6 +234,28 @@ pub fn spawn(
     });
 }
 
+/// Runs a collection once, without the UI, and returns the results.
+pub async fn run_collection(
+    engine: &Engine,
+    collection: &str,
+    requests: &[SavedRequest],
+    vars: &HashMap<String, String>,
+) -> LastRun {
+    let mut run = LastRun {
+        collection: collection.to_string(),
+        started_at: unix_seconds(),
+        iterations: 1,
+        rows: Vec::new(),
+        aborted: false,
+    };
+
+    for request in requests {
+        run.rows.push(run_one(engine, request, vars, 1).await);
+    }
+
+    run
+}
+
 /// Executes one request with its scripts.
 async fn run_one(
     engine: &Engine,

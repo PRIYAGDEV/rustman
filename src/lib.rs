@@ -10,6 +10,8 @@ pub mod http;
 pub mod interp;
 pub mod mocks;
 pub mod model;
+pub mod monitors;
+pub mod notify;
 pub mod oauth;
 pub mod openapi;
 pub mod postman;

@@ -26,6 +26,7 @@ serde_yaml = "0.9"
 axum = "0.8"
 tower = "0.5"
 tokio-util = { version = "0.7", features = ["rt"] }
+notify-rust = "4"
 # default-fancy uses the pure-Rust regex engine, so no oniguruma C build is needed.
 syntect = { version = "5", default-features = false, features = [
     "default-fancy",

@@ -16,6 +16,7 @@ use tongs::http::{spawn_engine, Engine};
 use tongs::graphql;
 use tongs::http::execute;
 use tongs::mocks::{self, MockDocument, MockLogEntry, MockRoute};
+use tongs::monitors::{self, Monitor, MonitorDocument, MonitorEvent};
 use tongs::model::{
     new_id, ApiKeyLocation, Auth, Collection, EnvVar, GrantType, Job, Method, Reply, RequestKind,
     ResponseData, SavedRequest,
@@ -43,6 +44,7 @@ enum SidebarSection {
     History,
     Environment,
     Mocks,
+    Monitors,
 }
 
 /// A deferred sidebar mutation, applied after the borrow of the workspace ends.
@@ -229,6 +231,13 @@ struct Tongs {
     introspection_tx: Sender<Result<String, String>>,
     introspection_rx: Receiver<Result<String, String>>,
 
+    monitors: Vec<Monitor>,
+    monitor_events_tx: Sender<MonitorEvent>,
+    monitor_events_rx: Receiver<MonitorEvent>,
+    monitor_results: HashMap<String, LastRun>,
+    monitor_token: Option<tokio_util::sync::CancellationToken>,
+    monitor_error: Option<String>,
+
     mock_routes: Vec<MockRoute>,
     mock_port: u16,
     mock_server: Option<tokio_util::sync::CancellationToken>,
@@ -282,8 +291,12 @@ impl Tongs {
         let (ws_tx, ws_rx) = channel();
         let (mock_log_tx, mock_log_rx) = channel();
         let mocks: MockDocument = store::load_document(store::MOCKS_FILE);
+        let (monitor_events_tx, monitor_events_rx) = channel();
+        let monitors_document: MonitorDocument =
+            store::load_document(store::MONITORS_FILE);
         let last_run: LastRun = store::load_document(store::LAST_RUN_FILE);
-        Self {
+
+        let mut app = Self {
             workspace: Workspace::load(),
             interpolated_vars: HashMap::new(),
             method: Method::Get,
@@ -314,6 +327,12 @@ impl Tongs {
             introspection_pending: false,
             introspection_tx,
             introspection_rx,
+            monitors: monitors_document.monitors,
+            monitor_events_tx,
+            monitor_events_rx,
+            monitor_results: HashMap::new(),
+            monitor_token: None,
+            monitor_error: None,
             mock_routes: mocks.routes,
             mock_port: mocks.port,
             mock_server: None,
@@ -353,7 +372,10 @@ impl Tongs {
             in_flight: false,
             last_sent: None,
             dirty: false,
-        }
+        };
+
+        app.restart_monitors();
+        app
     }
 
     fn persist(&mut self) {
@@ -367,6 +389,13 @@ impl Tongs {
         };
         if let Err(err) = store::save_document(store::MOCKS_FILE, &mocks) {
             self.notice = Some(format!("could not save mocks: {err}"));
+        }
+
+        let monitors = MonitorDocument {
+            monitors: self.monitors.clone(),
+        };
+        if let Err(err) = store::save_document(store::MONITORS_FILE, &monitors) {
+            self.notice = Some(format!("could not save monitors: {err}"));
         }
     }
 
@@ -389,6 +418,7 @@ impl Tongs {
 
         let raw_headers = parse_header_lines(&self.headers_text);
         let mut vars = self.vars();
+        let mut headers_source = raw_headers.clone();
 
         if !self.pre_script.trim().is_empty() {
             let outcome = scripts::run(
@@ -396,7 +426,7 @@ impl Tongs {
                 &scripts::ScriptRequest {
                     url: self.url.trim().to_string(),
                     method: self.method.as_str().to_string(),
-                    headers: raw_headers.clone(),
+                    headers: raw_headers,
                 },
                 None,
                 &vars,
@@ -406,6 +436,7 @@ impl Tongs {
                 self.script_error = Some(format!("pre-request script: {err}"));
             }
             self.test_results.extend(outcome.tests);
+            headers_source = outcome.headers;
             for (key, value) in outcome.variables {
                 vars.insert(key.clone(), value.clone());
                 self.session_vars.insert(key, value);
@@ -417,7 +448,7 @@ impl Tongs {
             return;
         }
 
-        let mut headers = raw_headers
+        let mut headers = headers_source
             .into_iter()
             .map(|(key, value)| {
                 (
@@ -693,6 +724,12 @@ impl Tongs {
                     {
                         self.section = SidebarSection::Mocks;
                     }
+                    if ui
+                        .selectable_label(self.section == SidebarSection::Monitors, "Monitors")
+                        .clicked()
+                    {
+                        self.section = SidebarSection::Monitors;
+                    }
                 });
                 ui.separator();
 
@@ -854,6 +891,153 @@ impl Tongs {
                             });
                         if let Some(index) = replay {
                             actions.push(Action::ReplayHistory(index));
+                        }
+                    }
+                    SidebarSection::Monitors => {
+                        let mut changed = false;
+                        let mut run_now = None;
+                        let mut remove = None;
+
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Monitors").strong());
+                            if ui.small_button("+ monitor").clicked() {
+                                let collection_id = workspace
+                                    .collections
+                                    .first()
+                                    .map(|collection| collection.id.clone())
+                                    .unwrap_or_default();
+                                self.monitors.push(Monitor {
+                                    collection_id,
+                                    ..Monitor::default()
+                                });
+                                changed = true;
+                                dirty = true;
+                            }
+                        });
+
+                        if let Some(error) = &self.monitor_error {
+                            ui.label(
+                                egui::RichText::new(error)
+                                    .color(egui::Color32::from_rgb(0xd9, 0x30, 0x25)),
+                            );
+                        }
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("monitors_scroll")
+                            .max_height(260.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if self.monitors.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "No monitors yet — add one and pick a collection.",
+                                        )
+                                        .weak(),
+                                    );
+                                }
+
+                                for (index, monitor) in self.monitors.iter_mut().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut monitor.enabled, "").changed() {
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut monitor.name)
+                                                    .hint_text("name")
+                                                    .desired_width(
+                                                        (ui.available_width() - 40.0).max(60.0),
+                                                    ),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        if ui.small_button("x").clicked() {
+                                            remove = Some(index);
+                                        }
+                                    });
+
+                                    ui.indent(("monitor_settings", index), |ui| {
+                                        ui.horizontal(|ui| {
+                                            let label = workspace
+                                                .collections
+                                                .iter()
+                                                .find(|collection| {
+                                                    collection.id == monitor.collection_id
+                                                })
+                                                .map(|collection| collection.name.clone())
+                                                .unwrap_or_else(|| "missing collection".to_string());
+
+                                            egui::ComboBox::from_id_salt(("monitor_collection", index))
+                                                .selected_text(label)
+                                                .width(150.0)
+                                                .show_ui(ui, |ui| {
+                                                    for collection in &workspace.collections {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut monitor.collection_id,
+                                                                collection.id.clone(),
+                                                                collection.name.clone(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                });
+
+                                            ui.label("every");
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(
+                                                        &mut monitor.interval_minutes,
+                                                    )
+                                                    .range(1..=1440)
+                                                    .suffix(" min"),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+
+                                            if ui.small_button("Run now").clicked() {
+                                                run_now = Some(index);
+                                            }
+                                        });
+
+                                        if let Some(run) = self.monitor_results.get(&monitor.id) {
+                                            let failed = run.failed();
+                                            let color = if failed > 0 {
+                                                egui::Color32::from_rgb(0xd9, 0x30, 0x25)
+                                            } else {
+                                                egui::Color32::from_rgb(0x2e, 0xa0, 0x43)
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "last run: {} passed, {} failed",
+                                                    run.passed(),
+                                                    failed
+                                                ))
+                                                .color(color)
+                                                .small(),
+                                            );
+                                        }
+                                    });
+                                    ui.separator();
+                                }
+
+                                if let Some(index) = remove {
+                                    self.monitors.remove(index);
+                                }
+                            });
+
+                        if changed || remove.is_some() {
+                            self.dirty = true;
+                            self.restart_monitors();
+                        }
+                        if let Some(index) = run_now {
+                            self.run_monitor_now(index);
                         }
                     }
                     SidebarSection::Mocks => {
@@ -1537,6 +1721,87 @@ impl Tongs {
                 RunnerEvent::Failed(err) => {
                     self.runner_running = false;
                     self.notice = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Cancels every running monitor task and restarts the enabled ones.
+    fn restart_monitors(&mut self) {
+        if let Some(token) = self.monitor_token.take() {
+            token.cancel();
+        }
+
+        let pairs: Vec<(Monitor, Collection)> = self
+            .monitors
+            .iter()
+            .filter(|monitor| monitor.enabled)
+            .filter_map(|monitor| {
+                self.workspace
+                    .collections
+                    .iter()
+                    .find(|collection| collection.id == monitor.collection_id)
+                    .map(|collection| (monitor.clone(), collection.clone()))
+            })
+            .collect();
+
+        if pairs.is_empty() {
+            return;
+        }
+
+        let token = tokio_util::sync::CancellationToken::new();
+        monitors::start_all(
+            &self.engine,
+            pairs,
+            self.vars(),
+            self.monitor_events_tx.clone(),
+            token.clone(),
+        );
+        self.monitor_token = Some(token);
+    }
+
+    fn run_monitor_now(&mut self, index: usize) {
+        let Some(monitor) = self.monitors.get(index).cloned() else {
+            return;
+        };
+
+        let Some(collection) = self
+            .workspace
+            .collections
+            .iter()
+            .find(|collection| collection.id == monitor.collection_id)
+            .cloned()
+        else {
+            self.notice = Some("that monitor's collection no longer exists".to_string());
+            return;
+        };
+
+        monitors::run_now(
+            &self.engine,
+            monitor,
+            collection,
+            self.vars(),
+            self.monitor_events_tx.clone(),
+        );
+        self.notice = Some("monitor run started".to_string());
+    }
+
+    fn drain_monitors(&mut self) {
+        while let Ok(event) = self.monitor_events_rx.try_recv() {
+            match event {
+                MonitorEvent::Fired(run) => {
+                    self.monitor_error = None;
+                    self.monitor_results
+                        .insert(run.monitor_id.clone(), run.run.clone());
+                    self.notice = Some(format!(
+                        "monitor `{}` ran: {} passed, {} failed",
+                        run.name,
+                        run.run.passed(),
+                        run.run.failed()
+                    ));
+                }
+                MonitorEvent::Failed { error, .. } => {
+                    self.monitor_error = Some(error);
                 }
             }
         }
@@ -2689,6 +2954,7 @@ impl eframe::App for Tongs {
         self.drain_introspection();
         self.drain_ws();
         self.drain_mock_log();
+        self.drain_monitors();
         self.interpolated_vars = interp::vars_from(&self.workspace.environment);
         if self.in_flight
             || self.runner_running
@@ -2696,6 +2962,7 @@ impl eframe::App for Tongs {
             || self.introspection_pending
             || self.ws_status == WsStatus::Connecting
             || self.mock_server.is_some()
+            || self.monitors.iter().any(|monitor| monitor.enabled)
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
