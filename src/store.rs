@@ -1,4 +1,4 @@
-//! Persistence: the whole workspace as JSON files under `~/.rustman/`.
+//! Persistence: the whole workspace as JSON files under `~/.tongs/`.
 //!
 //! Every document is written to `<name>.json.tmp` first and then renamed over
 //! its target, so an interrupted write can never publish a half-written file.
@@ -23,7 +23,7 @@ const HISTORY_FILE: &str = "history.json";
 /// How many history entries are kept on disk and in memory.
 const HISTORY_LIMIT: usize = 100;
 
-/// Everything Rustman keeps on disk.
+/// Everything Tongs keeps on disk.
 #[derive(Debug, Default)]
 pub struct Workspace {
     pub collections: Vec<Collection>,
@@ -31,7 +31,7 @@ pub struct Workspace {
     pub history: Vec<HistoryEntry>,
 }
 
-/// Base directory for all state (`~/.rustman`).
+/// Base directory for all state (`~/.tongs`).
 pub fn dir() -> PathBuf {
     let home = if cfg!(windows) {
         std::env::var_os("USERPROFILE")
@@ -40,9 +40,9 @@ pub fn dir() -> PathBuf {
     };
 
     match home {
-        Some(home) if !home.is_empty() => PathBuf::from(home).join(".rustman"),
+        Some(home) if !home.is_empty() => PathBuf::from(home).join(".tongs"),
         // No usable home variable: stay relative rather than panicking.
-        _ => PathBuf::from(".rustman"),
+        _ => PathBuf::from(".tongs"),
     }
 }
 
@@ -148,7 +148,7 @@ mod tests {
     use crate::model::{Auth, EnvVar, SavedRequest};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Unique, self-cleaning temp directory so tests never touch `~/.rustman`.
+    /// Unique, self-cleaning temp directory so tests never touch `~/.tongs`.
     struct TempDir {
         path: PathBuf,
     }
@@ -163,7 +163,7 @@ mod tests {
                 .unwrap_or_default();
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "rustman-store-{label}-{}-{nanos:x}-{seq:x}",
+                "tongs-store-{label}-{}-{nanos:x}-{seq:x}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&path);
@@ -197,6 +197,8 @@ mod tests {
                 auth: Auth::Bearer {
                     token: "secret".to_string(),
                 },
+                timeout_secs: Some(45),
+                insecure: true,
             }],
         });
         ws.environment = Environment {
@@ -261,6 +263,8 @@ mod tests {
                 token: "secret".to_string()
             }
         );
+        assert_eq!(req.timeout_secs, Some(45));
+        assert!(req.insecure);
 
         // Environment.
         assert_eq!(loaded.environment.name, "dev");
@@ -468,12 +472,12 @@ mod tests {
     }
 
     #[test]
-    fn dir_points_at_dot_rustman_and_never_panics() {
+    fn dir_points_at_dot_tongs_and_never_panics() {
         let path = dir();
 
         assert_eq!(
             path.file_name().map(|name| name.to_os_string()),
-            Some(std::ffi::OsString::from(".rustman"))
+            Some(std::ffi::OsString::from(".tongs"))
         );
     }
 }

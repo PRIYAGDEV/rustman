@@ -1,4 +1,4 @@
-//! Rustman — a native Rust HTTP client.
+//! Tongs — a native Rust HTTP client.
 //!
 //! The binary is a thin egui shell over the library: it owns the workspace
 //! document, renders the panels and forwards requests to the http thread.
@@ -8,13 +8,13 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 use eframe::egui;
-use rustman::http::spawn_engine;
-use rustman::model::{
+use tongs::curl;
+use tongs::http::{spawn_engine, Engine};
+use tongs::model::{
     new_id, ApiKeyLocation, Auth, Collection, EnvVar, Job, Method, Reply, ResponseData, SavedRequest,
 };
-use rustman::store::Workspace;
-use rustman::{highlight, interp, postman};
-use tokio::sync::mpsc::UnboundedSender;
+use tongs::store::Workspace;
+use tongs::{highlight, interp, postman};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestTab {
@@ -85,6 +85,15 @@ fn headers_to_text(headers: &[(String, String)]) -> String {
         .join("\n")
 }
 
+/// Copies text to the system clipboard.
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|err| format!("clipboard unavailable: {err}"))?;
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|err| format!("clipboard write failed: {err}"))
+}
+
 /// Pretty-prints a JSON body, leaving anything else untouched.
 fn pretty_body(body: &str, content_type: Option<&str>) -> String {
     let looks_json = content_type
@@ -111,6 +120,8 @@ struct LoadedRequest {
     headers_text: String,
     body: String,
     auth: Auth,
+    timeout_secs: Option<u64>,
+    insecure: bool,
 }
 
 /// Maps one saved request onto the editor fields, so the click handler stays a
@@ -122,6 +133,8 @@ fn load_request(request: &SavedRequest) -> LoadedRequest {
         headers_text: headers_to_text(&request.headers),
         body: request.body.clone(),
         auth: request.auth.clone(),
+        timeout_secs: request.timeout_secs,
+        insecure: request.insecure,
     }
 }
 
@@ -153,7 +166,7 @@ fn selection_after_request_removed(
     }
 }
 
-struct Rustman {
+struct Tongs {
     workspace: Workspace,
     interpolated_vars: HashMap<String, String>,
 
@@ -163,6 +176,9 @@ struct Rustman {
     body: String,
     auth: Auth,
 
+    timeout_secs: Option<u64>,
+    insecure: bool,
+
     tab: RequestTab,
     section: SidebarSection,
     selected: Option<(usize, usize)>,
@@ -170,7 +186,10 @@ struct Rustman {
     import_path: String,
     notice: Option<String>,
 
-    job_tx: UnboundedSender<Job>,
+    curl_open: bool,
+    curl_text: String,
+
+    engine: Engine,
     reply_rx: Receiver<Reply>,
     response: Option<ResponseData>,
     error: Option<String>,
@@ -179,8 +198,8 @@ struct Rustman {
     dirty: bool,
 }
 
-impl Rustman {
-    fn new(job_tx: UnboundedSender<Job>, reply_rx: Receiver<Reply>) -> Self {
+impl Tongs {
+    fn new(engine: Engine, reply_rx: Receiver<Reply>) -> Self {
         Self {
             workspace: Workspace::load(),
             interpolated_vars: HashMap::new(),
@@ -189,13 +208,17 @@ impl Rustman {
             headers_text: String::new(),
             body: String::new(),
             auth: Auth::None,
+            timeout_secs: None,
+            insecure: false,
             tab: RequestTab::Headers,
             section: SidebarSection::Collections,
             selected: None,
             new_collection: String::new(),
             import_path: String::new(),
             notice: None,
-            job_tx,
+            curl_open: false,
+            curl_text: String::new(),
+            engine,
             reply_rx,
             response: None,
             error: None,
@@ -258,9 +281,11 @@ impl Rustman {
             headers,
             body,
             auth,
+            timeout_secs: self.timeout_secs,
+            insecure: self.insecure,
         };
 
-        match self.job_tx.send(job) {
+        match self.engine.submit(job) {
             Ok(()) => {
                 self.in_flight = true;
                 self.error = None;
@@ -294,6 +319,8 @@ impl Rustman {
         request.headers = headers;
         request.body = self.body.clone();
         request.auth = self.auth.clone();
+        request.timeout_secs = self.timeout_secs;
+        request.insecure = self.insecure;
 
         self.dirty = true;
         self.notice = Some("saved".to_string());
@@ -491,6 +518,14 @@ impl Rustman {
 
                         ui.add_space(4.0);
                         ui.separator();
+                        if ui
+                            .button("Import cURL")
+                            .on_hover_text("Paste a curl command and turn it into a request")
+                            .clicked()
+                        {
+                            self.curl_open = true;
+                        }
+                        ui.add_space(4.0);
                         ui.label(egui::RichText::new("Import Postman collection").weak());
                         ui.horizontal(|ui| {
                             ui.add(
@@ -618,6 +653,8 @@ impl Rustman {
                             headers: parse_header_lines(&self.headers_text),
                             body: self.body.clone(),
                             auth: self.auth.clone(),
+                            timeout_secs: self.timeout_secs,
+                            insecure: self.insecure,
                         };
                         collection.requests.push(request);
                         let index = collection.requests.len() - 1;
@@ -652,6 +689,8 @@ impl Rustman {
                         self.headers_text = loaded.headers_text;
                         self.body = loaded.body;
                         self.auth = loaded.auth;
+                        self.timeout_secs = loaded.timeout_secs;
+                        self.insecure = loaded.insecure;
                         self.selected = Some((collection_index, request_index));
                     }
                 }
@@ -682,6 +721,138 @@ impl Rustman {
                 Err(err) => self.notice = Some(format!("import failed: {err}")),
             },
             Err(err) => self.notice = Some(format!("cannot read {path}: {err}")),
+        }
+    }
+
+    /// Applies a parsed command line to the editor and saves it to a collection
+    /// named `cURL`, so an import is not lost when the app closes.
+    fn import_curl(&mut self) {
+        let parsed = match curl::parse(&self.curl_text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.notice = Some(format!("cURL import failed: {err}"));
+                return;
+            }
+        };
+
+        self.method = parsed.method;
+        self.url = parsed.url.clone();
+        self.headers_text = headers_to_text(&parsed.headers);
+        self.body = parsed.body.clone().unwrap_or_default();
+        self.auth = parsed.auth.clone();
+        self.timeout_secs = parsed.timeout_secs;
+        self.insecure = parsed.insecure;
+
+        let request = SavedRequest {
+            id: new_id("req"),
+            name: String::new(),
+            method: parsed.method,
+            url: parsed.url.clone(),
+            headers: parsed.headers,
+            body: parsed.body.unwrap_or_default(),
+            auth: parsed.auth,
+            timeout_secs: parsed.timeout_secs,
+            insecure: parsed.insecure,
+        };
+
+        let collection_index = match self
+            .workspace
+            .collections
+            .iter()
+            .position(|collection| collection.name == "cURL")
+        {
+            Some(index) => index,
+            None => {
+                self.workspace.collections.push(Collection {
+                    id: new_id("col"),
+                    name: "cURL".to_string(),
+                    requests: Vec::new(),
+                });
+                self.workspace.collections.len() - 1
+            }
+        };
+
+        self.workspace.collections[collection_index]
+            .requests
+            .push(request);
+        let request_index = self.workspace.collections[collection_index].requests.len() - 1;
+
+        self.selected = Some((collection_index, request_index));
+        self.section = SidebarSection::Collections;
+        self.curl_open = false;
+        self.curl_text.clear();
+        self.dirty = true;
+        self.notice = Some(format!("imported request for {}", self.url));
+    }
+
+    /// Copies the request currently in the editor as a shell command.
+    fn export_curl(&mut self) {
+        let headers = parse_header_lines(&self.headers_text);
+        let body = if self.body.trim().is_empty() {
+            None
+        } else {
+            Some(self.body.as_str())
+        };
+
+        let command = curl::format(
+            self.method,
+            self.url.trim(),
+            &headers,
+            body,
+            &self.auth,
+            self.timeout_secs,
+            self.insecure,
+        );
+
+        self.notice = Some(match copy_to_clipboard(&command) {
+            Ok(()) => "request copied to the clipboard as a shell command".to_string(),
+            Err(err) => err,
+        });
+    }
+
+    fn curl_modal(&mut self, ctx: &egui::Context) {
+        if !self.curl_open {
+            return;
+        }
+
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Import cURL")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Paste a command line. -X, -H, -d/--data/--data-raw, --json, -u, \
+                         --max-time and -k are understood; other flags are ignored.",
+                    )
+                    .weak(),
+                );
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.curl_text)
+                        .code_editor()
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(
+                            "curl 'https://httpbin.org/post' -H 'Accept: application/json' -d '{}'",
+                        ),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Import").clicked() {
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.curl_open = false;
+                    }
+                });
+            });
+
+        if close {
+            self.import_curl();
+        } else if !open {
+            self.curl_open = false;
         }
     }
 
@@ -734,6 +905,24 @@ impl Rustman {
             }
             if let Some(notice) = &self.notice {
                 ui.label(egui::RichText::new(notice).weak());
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.insecure, "Skip TLS verification")
+                .on_hover_text("curl -k: accept self-signed certificates");
+            ui.add_space(8.0);
+            let mut has_timeout = self.timeout_secs.is_some();
+            if ui.checkbox(&mut has_timeout, "Timeout").changed() {
+                self.timeout_secs = if has_timeout { Some(30) } else { None };
+            }
+            if let Some(secs) = &mut self.timeout_secs {
+                ui.add(
+                    egui::DragValue::new(secs)
+                        .range(1..=600)
+                        .suffix(" s")
+                        .speed(1.0),
+                );
             }
         });
         ui.separator();
@@ -855,6 +1044,20 @@ impl Rustman {
     }
 
     fn response_pane(&mut self, ui: &mut egui::Ui) {
+        let mut export = false;
+        ui.horizontal(|ui| {
+            if ui
+                .button("Export as cURL")
+                .on_hover_text("Copy this request as a curl command")
+                .clicked()
+            {
+                export = true;
+            }
+        });
+        if export {
+            self.export_curl();
+        }
+
         if let Some(error) = &self.error {
             ui.add_space(8.0);
             ui.label(
@@ -926,7 +1129,7 @@ impl Rustman {
     }
 }
 
-impl eframe::App for Rustman {
+impl eframe::App for Tongs {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_replies();
         self.interpolated_vars = interp::vars_from(&self.workspace.environment);
@@ -936,6 +1139,7 @@ impl eframe::App for Rustman {
 
         self.top_bar(ctx);
         self.sidebar(ctx);
+        self.curl_modal(ctx);
 
         egui::TopBottomPanel::bottom("response_panel")
             .resizable(true)
@@ -956,18 +1160,22 @@ impl eframe::App for Rustman {
 /// result. Used to verify the network stack without a display.
 fn selftest() -> i32 {
     let (reply_tx, reply_rx) = channel::<Reply>();
-    let job_tx = spawn_engine(reply_tx);
+    let engine = match spawn_engine(reply_tx) {
+        Ok(engine) => engine,
+        Err(err) => {
+            eprintln!("selftest: {err}");
+            return 1;
+        }
+    };
 
     let job = Job {
         method: Method::Get,
         url: "https://httpbin.org/get".to_string(),
-        headers: Vec::new(),
-        body: None,
-        auth: Auth::None,
+        ..Job::default()
     };
 
-    if job_tx.send(job).is_err() {
-        eprintln!("selftest: the http engine is not running");
+    if let Err(err) = engine.submit(job) {
+        eprintln!("selftest: {err}");
         return 1;
     }
 
@@ -1000,20 +1208,26 @@ fn main() -> eframe::Result<()> {
     }
 
     let (reply_tx, reply_rx) = channel::<Reply>();
-    let job_tx = spawn_engine(reply_tx);
+    let engine = match spawn_engine(reply_tx) {
+        Ok(engine) => engine,
+        Err(err) => {
+            eprintln!("tongs: {err}");
+            std::process::exit(1);
+        }
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([860.0, 520.0])
-            .with_title("Rustman"),
+            .with_title("Tongs"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Rustman",
+        "Tongs",
         options,
-        Box::new(move |_cc| Ok(Box::new(Rustman::new(job_tx, reply_rx)))),
+        Box::new(move |_cc| Ok(Box::new(Tongs::new(engine, reply_rx)))),
     )
 }
 

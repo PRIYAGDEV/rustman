@@ -84,6 +84,12 @@ pub struct SavedRequest {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub auth: Auth,
+    /// Per-request timeout in seconds; `None` uses the engine default.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Skip TLS certificate verification for this request (`curl -k`).
+    #[serde(default)]
+    pub insecure: bool,
 }
 
 /// A named group of saved requests.
@@ -130,13 +136,15 @@ pub struct HistoryEntry {
 }
 
 /// One request handed from the UI thread to the http thread.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Job {
     pub method: Method,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
     pub auth: Auth,
+    pub timeout_secs: Option<u64>,
+    pub insecure: bool,
 }
 
 /// One result handed from the http thread back to the UI.
