@@ -104,6 +104,55 @@ fn pretty_body(body: &str, content_type: Option<&str>) -> String {
     body.to_string()
 }
 
+/// The editor state a sidebar selection loads into the main pane.
+struct LoadedRequest {
+    method: Method,
+    url: String,
+    headers_text: String,
+    body: String,
+    auth: Auth,
+}
+
+/// Maps one saved request onto the editor fields, so the click handler stays a
+/// thin assignment and the mapping itself is testable without a UI.
+fn load_request(request: &SavedRequest) -> LoadedRequest {
+    LoadedRequest {
+        method: request.method,
+        url: request.url.clone(),
+        headers_text: headers_to_text(&request.headers),
+        body: request.body.clone(),
+        auth: request.auth.clone(),
+    }
+}
+
+/// Keeps the sidebar selection pointing at the same item after a collection is
+/// removed, so deleting one collection does not silently deselect another.
+fn selection_after_collection_removed(
+    selected: Option<(usize, usize)>,
+    removed: usize,
+) -> Option<(usize, usize)> {
+    match selected {
+        Some((collection, _request)) if collection == removed => None,
+        Some((collection, request)) if collection > removed => Some((collection - 1, request)),
+        other => other,
+    }
+}
+
+/// Same idea for a removed request inside one collection.
+fn selection_after_request_removed(
+    selected: Option<(usize, usize)>,
+    collection: usize,
+    removed: usize,
+) -> Option<(usize, usize)> {
+    match selected {
+        Some((index, request)) if index == collection && request == removed => None,
+        Some((index, request)) if index == collection && request > removed => {
+            Some((index, request - 1))
+        }
+        other => other,
+    }
+}
+
 struct Rustman {
     workspace: Workspace,
     interpolated_vars: HashMap<String, String>,
@@ -219,6 +268,35 @@ impl Rustman {
             }
             Err(_) => self.error = Some("the http engine is no longer running".to_string()),
         }
+    }
+
+    /// Writes the editor state back into the request currently selected in the
+    /// sidebar, so loading a request is not one-way.
+    fn save_selected(&mut self) {
+        let Some((collection_index, request_index)) = self.selected else {
+            self.notice = Some("select a request in the sidebar first".to_string());
+            return;
+        };
+
+        let headers = parse_header_lines(&self.headers_text);
+        let Some(request) = self
+            .workspace
+            .collections
+            .get_mut(collection_index)
+            .and_then(|collection| collection.requests.get_mut(request_index))
+        else {
+            self.notice = Some("that request no longer exists".to_string());
+            return;
+        };
+
+        request.method = self.method;
+        request.url = self.url.clone();
+        request.headers = headers;
+        request.body = self.body.clone();
+        request.auth = self.auth.clone();
+
+        self.dirty = true;
+        self.notice = Some("saved".to_string());
     }
 
     fn drain_replies(&mut self) {
@@ -339,9 +417,21 @@ impl Rustman {
                         });
                         ui.add_space(4.0);
 
+                        if workspace.collections.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new("No collections yet.").weak());
+                            ui.label(
+                                egui::RichText::new(
+                                    "Type a name above, then press + or Enter to create one.",
+                                )
+                                .weak(),
+                            );
+                            ui.add_space(6.0);
+                        }
+
                         egui::ScrollArea::vertical()
                             .id_salt("collections_scroll")
-                            .max_height(ui.available_height() - 120.0)
+                            .max_height((ui.available_height() - 120.0).max(80.0))
                             .show(ui, |ui| {
                                 for (collection_index, collection) in
                                     workspace.collections.iter_mut().enumerate()
@@ -351,10 +441,13 @@ impl Rustman {
                                         {
                                             actions.push(Action::AddRequest(collection_index));
                                         }
-                                        ui.add(
+                                        let name_edit = ui.add(
                                             egui::TextEdit::singleline(&mut collection.name)
                                                 .desired_width(ui.available_width() - 52.0),
                                         );
+                                        if name_edit.changed() {
+                                            dirty = true;
+                                        }
                                         if ui.small_button("x").on_hover_text("Delete").clicked() {
                                             actions.push(Action::DeleteCollection(collection_index));
                                         }
@@ -509,7 +602,7 @@ impl Rustman {
                 Action::DeleteCollection(index) => {
                     if index < self.workspace.collections.len() {
                         self.workspace.collections.remove(index);
-                        self.selected = None;
+                        self.selected = selection_after_collection_removed(self.selected, index);
                         self.dirty = true;
                     }
                 }
@@ -517,7 +610,9 @@ impl Rustman {
                     if let Some(collection) = self.workspace.collections.get_mut(collection_index) {
                         let request = SavedRequest {
                             id: new_id("req"),
-                            name: "New request".to_string(),
+                            // Empty name falls back to the URL in the sidebar, which
+                            // keeps several new requests distinguishable.
+                            name: String::new(),
                             method: self.method,
                             url: self.url.clone(),
                             headers: parse_header_lines(&self.headers_text),
@@ -534,23 +629,29 @@ impl Rustman {
                     if let Some(collection) = self.workspace.collections.get_mut(collection_index) {
                         if request_index < collection.requests.len() {
                             collection.requests.remove(request_index);
-                            self.selected = None;
+                            self.selected = selection_after_request_removed(
+                                self.selected,
+                                collection_index,
+                                request_index,
+                            );
                             self.dirty = true;
                         }
                     }
                 }
                 Action::SelectRequest(collection_index, request_index) => {
-                    if let Some(request) = self
+                    let loaded = self
                         .workspace
                         .collections
                         .get(collection_index)
                         .and_then(|collection| collection.requests.get(request_index))
-                    {
-                        self.method = request.method;
-                        self.url = request.url.clone();
-                        self.headers_text = headers_to_text(&request.headers);
-                        self.body = request.body.clone();
-                        self.auth = request.auth.clone();
+                        .map(load_request);
+
+                    if let Some(loaded) = loaded {
+                        self.method = loaded.method;
+                        self.url = loaded.url;
+                        self.headers_text = loaded.headers_text;
+                        self.body = loaded.body;
+                        self.auth = loaded.auth;
                         self.selected = Some((collection_index, request_index));
                     }
                 }
@@ -586,6 +687,31 @@ impl Rustman {
 
     fn request_pane(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
+
+        if let Some((collection_index, request_index)) = self.selected {
+            let mut renamed = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Name").weak());
+                if let Some(request) = self
+                    .workspace
+                    .collections
+                    .get_mut(collection_index)
+                    .and_then(|collection| collection.requests.get_mut(request_index))
+                {
+                    renamed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut request.name)
+                                .hint_text("unnamed — the sidebar shows its URL")
+                                .desired_width(280.0),
+                        )
+                        .changed();
+                }
+            });
+            if renamed {
+                self.dirty = true;
+            }
+        }
+
         ui.horizontal(|ui| {
             for (tab, label) in [
                 (RequestTab::Headers, "Headers"),
@@ -594,6 +720,16 @@ impl Rustman {
             ] {
                 if ui.selectable_label(self.tab == tab, label).clicked() {
                     self.tab = tab;
+                }
+            }
+            if self.selected.is_some() {
+                ui.separator();
+                if ui
+                    .button("Save")
+                    .on_hover_text("Write these edits back to the selected request")
+                    .clicked()
+                {
+                    self.save_selected();
                 }
             }
             if let Some(notice) = &self.notice {
@@ -879,4 +1015,62 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |_cc| Ok(Box::new(Rustman::new(job_tx, reply_rx)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_a_collection_keeps_the_selection_aligned() {
+        assert_eq!(
+            selection_after_collection_removed(Some((2, 0)), 0),
+            Some((1, 0))
+        );
+        assert_eq!(selection_after_collection_removed(Some((1, 3)), 1), None);
+        assert_eq!(
+            selection_after_collection_removed(Some((0, 0)), 2),
+            Some((0, 0))
+        );
+        assert_eq!(selection_after_collection_removed(None, 0), None);
+    }
+
+    #[test]
+    fn deleting_a_request_shifts_or_clears_the_selection() {
+        assert_eq!(
+            selection_after_request_removed(Some((1, 2)), 1, 0),
+            Some((1, 1))
+        );
+        assert_eq!(selection_after_request_removed(Some((1, 0)), 1, 0), None);
+        assert_eq!(
+            selection_after_request_removed(Some((0, 2)), 1, 0),
+            Some((0, 2))
+        );
+        assert_eq!(
+            selection_after_request_removed(Some((1, 1)), 1, 3),
+            Some((1, 1))
+        );
+    }
+
+    #[test]
+    fn selecting_a_request_loads_every_editor_field() {
+        let request = SavedRequest {
+            id: "req-1".to_string(),
+            name: "Get IP".to_string(),
+            method: Method::Post,
+            url: "https://httpbin.org/post".to_string(),
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: "{\"a\":1}".to_string(),
+            auth: Auth::Bearer {
+                token: "tok".to_string(),
+            },
+        };
+
+        let loaded = load_request(&request);
+        assert_eq!(loaded.method, Method::Post);
+        assert_eq!(loaded.url, "https://httpbin.org/post");
+        assert_eq!(loaded.headers_text, "Content-Type: application/json");
+        assert_eq!(loaded.body, "{\"a\":1}");
+        assert!(matches!(loaded.auth, Auth::Bearer { ref token } if token == "tok"));
+    }
 }

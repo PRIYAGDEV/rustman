@@ -39,6 +39,8 @@ TLS session pool warm.
 
 1. Top bar: method dropdown (GET/POST/PUT/PATCH/DELETE), URL field, Send.
 2. Collections tree: create, rename (edit in place), delete, add requests.
+   Selecting a request loads it into the main pane; the `Save` button writes
+   the editor back to it. Renames and new requests persist immediately.
 3. Request pane: headers as `Key: Value` lines, raw body, auth tab
    (Bearer / Basic / API key in header or query).
 4. Response pane: colour-coded status, elapsed time, headers, JSON
