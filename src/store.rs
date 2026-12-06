@@ -199,6 +199,8 @@ mod tests {
                 },
                 timeout_secs: Some(45),
                 insecure: true,
+                pre_request_script: "pm.variables.set('a', '1');".to_string(),
+                post_response_script: String::new(),
             }],
         });
         ws.environment = Environment {
@@ -265,6 +267,8 @@ mod tests {
         );
         assert_eq!(req.timeout_secs, Some(45));
         assert!(req.insecure);
+        assert_eq!(req.pre_request_script, "pm.variables.set('a', '1');");
+        assert!(req.post_response_script.is_empty());
 
         // Environment.
         assert_eq!(loaded.environment.name, "dev");

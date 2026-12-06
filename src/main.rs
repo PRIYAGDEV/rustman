@@ -15,6 +15,7 @@ use tongs::model::{
     SavedRequest,
 };
 use tongs::oauth;
+use tongs::scripts::{self, TestResult};
 use tongs::store::Workspace;
 use tongs::{highlight, interp, postman};
 
@@ -96,6 +97,48 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
         .map_err(|err| format!("clipboard write failed: {err}"))
 }
 
+/// Applies `{{var}}` interpolation to every string an auth variant holds.
+fn interpolate_auth(auth: &Auth, vars: &HashMap<String, String>) -> Auth {
+    match auth {
+        Auth::None => Auth::None,
+        Auth::Bearer { token } => Auth::Bearer {
+            token: interp::interpolate(token, vars),
+        },
+        Auth::Basic { username, password } => Auth::Basic {
+            username: interp::interpolate(username, vars),
+            password: interp::interpolate(password, vars),
+        },
+        Auth::ApiKey {
+            key,
+            value,
+            location,
+        } => Auth::ApiKey {
+            key: interp::interpolate(key, vars),
+            value: interp::interpolate(value, vars),
+            location: *location,
+        },
+        Auth::OAuth2 {
+            client_id,
+            client_secret,
+            auth_url,
+            token_url,
+            scope,
+            grant,
+            access_token,
+            token_var,
+        } => Auth::OAuth2 {
+            client_id: interp::interpolate(client_id, vars),
+            client_secret: interp::interpolate(client_secret, vars),
+            auth_url: interp::interpolate(auth_url, vars),
+            token_url: interp::interpolate(token_url, vars),
+            scope: interp::interpolate(scope, vars),
+            grant: *grant,
+            access_token: interp::interpolate(access_token, vars),
+            token_var: token_var.clone(),
+        },
+    }
+}
+
 /// Pretty-prints a JSON body, leaving anything else untouched.
 fn pretty_body(body: &str, content_type: Option<&str>) -> String {
     let looks_json = content_type
@@ -124,6 +167,8 @@ struct LoadedRequest {
     auth: Auth,
     timeout_secs: Option<u64>,
     insecure: bool,
+    pre_request_script: String,
+    post_response_script: String,
 }
 
 /// Maps one saved request onto the editor fields, so the click handler stays a
@@ -137,6 +182,8 @@ fn load_request(request: &SavedRequest) -> LoadedRequest {
         auth: request.auth.clone(),
         timeout_secs: request.timeout_secs,
         insecure: request.insecure,
+        pre_request_script: request.pre_request_script.clone(),
+        post_response_script: request.post_response_script.clone(),
     }
 }
 
@@ -191,6 +238,12 @@ struct Tongs {
     curl_open: bool,
     curl_text: String,
 
+    pre_script: String,
+    post_script: String,
+    test_results: Vec<TestResult>,
+    script_error: Option<String>,
+    session_vars: HashMap<String, String>,
+
     oauth_tx: Sender<Result<oauth::Token, String>>,
     oauth_rx: Receiver<Result<oauth::Token, String>>,
     oauth_pending: bool,
@@ -202,7 +255,7 @@ struct Tongs {
     response: Option<ResponseData>,
     error: Option<String>,
     in_flight: bool,
-    last_sent: Option<(Method, String)>,
+    last_sent: Option<Job>,
     dirty: bool,
 }
 
@@ -227,6 +280,11 @@ impl Tongs {
             notice: None,
             curl_open: false,
             curl_text: String::new(),
+            pre_script: String::new(),
+            post_script: String::new(),
+            test_results: Vec::new(),
+            script_error: None,
+            session_vars: HashMap::new(),
             oauth_tx,
             oauth_rx,
             oauth_pending: false,
@@ -248,81 +306,84 @@ impl Tongs {
         }
     }
 
-    fn interpolate(&self, text: &str) -> String {
-        interp::interpolate(text, &self.interpolated_vars)
+    /// The environment variables plus anything this session's scripts set.
+    fn vars(&self) -> HashMap<String, String> {
+        let mut vars = self.interpolated_vars.clone();
+        for (key, value) in &self.session_vars {
+            vars.insert(key.clone(), value.clone());
+        }
+        vars
     }
 
     fn send(&mut self) {
-        let url = self.interpolate(self.url.trim());
+        if self.url.trim().is_empty() {
+            return;
+        }
+
+        self.test_results.clear();
+        self.script_error = None;
+
+        let raw_headers = parse_header_lines(&self.headers_text);
+        let mut vars = self.vars();
+
+        if !self.pre_script.trim().is_empty() {
+            let outcome = scripts::run(
+                &self.pre_script,
+                &scripts::ScriptRequest {
+                    url: self.url.trim().to_string(),
+                    method: self.method.as_str().to_string(),
+                    headers: raw_headers.clone(),
+                },
+                None,
+                &vars,
+            );
+
+            if let Some(err) = outcome.error {
+                self.script_error = Some(format!("pre-request script: {err}"));
+            }
+            self.test_results.extend(outcome.tests);
+            for (key, value) in outcome.variables {
+                vars.insert(key.clone(), value.clone());
+                self.session_vars.insert(key, value);
+            }
+        }
+
+        let url = interp::interpolate(self.url.trim(), &vars);
         if url.is_empty() {
             return;
         }
 
-        let headers = parse_header_lines(&self.headers_text)
+        let headers = raw_headers
             .into_iter()
-            .map(|(key, value)| (self.interpolate(&key), self.interpolate(&value)))
+            .map(|(key, value)| {
+                (
+                    interp::interpolate(&key, &vars),
+                    interp::interpolate(&value, &vars),
+                )
+            })
             .collect::<Vec<_>>();
 
         let body = if self.body.trim().is_empty() {
             None
         } else {
-            Some(self.interpolate(&self.body))
-        };
-
-        let auth = match &self.auth {
-            Auth::None => Auth::None,
-            Auth::Bearer { token } => Auth::Bearer {
-                token: self.interpolate(token),
-            },
-            Auth::Basic { username, password } => Auth::Basic {
-                username: self.interpolate(username),
-                password: self.interpolate(password),
-            },
-            Auth::ApiKey {
-                key,
-                value,
-                location,
-            } => Auth::ApiKey {
-                key: self.interpolate(key),
-                value: self.interpolate(value),
-                location: *location,
-            },
-            Auth::OAuth2 {
-                client_id,
-                client_secret,
-                auth_url,
-                token_url,
-                scope,
-                grant,
-                access_token,
-                token_var,
-            } => Auth::OAuth2 {
-                client_id: self.interpolate(client_id),
-                client_secret: self.interpolate(client_secret),
-                auth_url: self.interpolate(auth_url),
-                token_url: self.interpolate(token_url),
-                scope: self.interpolate(scope),
-                grant: *grant,
-                access_token: self.interpolate(access_token),
-                token_var: token_var.clone(),
-            },
+            Some(interp::interpolate(&self.body, &vars))
         };
 
         let job = Job {
             method: self.method,
-            url: url.clone(),
+            url,
             headers,
             body,
-            auth,
+            auth: interpolate_auth(&self.auth, &vars),
             timeout_secs: self.timeout_secs,
             insecure: self.insecure,
         };
 
-        match self.engine.submit(job) {
+        match self.engine.submit(job.clone()) {
             Ok(()) => {
                 self.in_flight = true;
                 self.error = None;
-                self.last_sent = Some((self.method, url));
+                self.last_sent = Some(job);
             }
             Err(_) => self.error = Some("the http engine is no longer running".to_string()),
         }
@@ -354,6 +415,8 @@ impl Tongs {
         request.auth = self.auth.clone();
         request.timeout_secs = self.timeout_secs;
         request.insecure = self.insecure;
+        request.pre_request_script = self.pre_script.clone();
+        request.post_response_script = self.post_script.clone();
 
         self.dirty = true;
         self.notice = Some("saved".to_string());
@@ -364,16 +427,47 @@ impl Tongs {
             self.in_flight = false;
             match reply.result {
                 Ok(data) => {
-                    if let Some((method, url)) = self.last_sent.clone() {
-                        self.workspace.record(method, url, Some(data.status));
+                    if let Some(job) = self.last_sent.clone() {
+                        self.workspace.record(job.method, job.url, Some(data.status));
                         self.dirty = true;
                     }
+
+                    if !self.post_script.trim().is_empty() {
+                        let request = self
+                            .last_sent
+                            .as_ref()
+                            .map(|job| scripts::ScriptRequest {
+                                url: job.url.clone(),
+                                method: job.method.as_str().to_string(),
+                                headers: job.headers.clone(),
+                            })
+                            .unwrap_or_default();
+
+                        let response = scripts::ScriptResponse {
+                            code: data.status,
+                            headers: data.headers.clone(),
+                            body: data.body.clone(),
+                            time_ms: data.elapsed.as_millis(),
+                        };
+
+                        let vars = self.vars();
+                        let outcome = scripts::run(&self.post_script, &request, Some(&response), &vars);
+
+                        if let Some(err) = outcome.error {
+                            self.script_error = Some(format!("post-response script: {err}"));
+                        }
+                        self.test_results.extend(outcome.tests);
+                        for (key, value) in outcome.variables {
+                            self.session_vars.insert(key, value);
+                        }
+                    }
+
                     self.response = Some(data);
                     self.error = None;
                 }
                 Err(err) => {
-                    if let Some((method, url)) = self.last_sent.clone() {
-                        self.workspace.record(method, url, None);
+                    if let Some(job) = self.last_sent.clone() {
+                        self.workspace.record(job.method, job.url, None);
                         self.dirty = true;
                     }
                     self.response = None;
@@ -385,6 +479,26 @@ impl Tongs {
 
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            egui::CollapsingHeader::new(egui::RichText::new("Pre-request script").weak())
+                .id_salt("pre_script_header")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.pre_script)
+                            .code_editor()
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("pm.variables.set('key', 'value');"),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "pm.variables get/set · pm.request.url, method, headers, setHeader",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                });
+
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
 
@@ -688,6 +802,8 @@ impl Tongs {
                             auth: self.auth.clone(),
                             timeout_secs: self.timeout_secs,
                             insecure: self.insecure,
+                            pre_request_script: self.pre_script.clone(),
+                            post_response_script: self.post_script.clone(),
                         };
                         collection.requests.push(request);
                         let index = collection.requests.len() - 1;
@@ -724,6 +840,8 @@ impl Tongs {
                         self.auth = loaded.auth;
                         self.timeout_secs = loaded.timeout_secs;
                         self.insecure = loaded.insecure;
+                        self.pre_script = loaded.pre_request_script;
+                        self.post_script = loaded.post_response_script;
                         self.selected = Some((collection_index, request_index));
                     }
                 }
@@ -786,6 +904,8 @@ impl Tongs {
             auth: parsed.auth,
             timeout_secs: parsed.timeout_secs,
             insecure: parsed.insecure,
+            pre_request_script: self.pre_script.clone(),
+            post_response_script: self.post_script.clone(),
         };
 
         let collection_index = match self
@@ -1355,6 +1475,43 @@ impl Tongs {
         }
     }
 
+    fn tests_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+
+        if let Some(error) = &self.script_error {
+            ui.label(
+                egui::RichText::new(error)
+                    .color(egui::Color32::from_rgb(0xd9, 0x30, 0x25))
+                    .monospace(),
+            );
+        }
+
+        let passed = self.test_results.iter().filter(|test| test.passed).count();
+        let failed = self.test_results.len() - passed;
+        ui.label(
+            egui::RichText::new(format!("Tests: {passed} passed, {failed} failed")).weak(),
+        );
+
+        egui::ScrollArea::vertical()
+            .id_salt("script_tests_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for test in &self.test_results {
+                    let (mark, color) = if test.passed {
+                        ("\u{2713}", egui::Color32::from_rgb(0x2e, 0xa0, 0x43))
+                    } else {
+                        ("\u{2717}", egui::Color32::from_rgb(0xd9, 0x30, 0x25))
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("{mark} {}", test.name)).color(color));
+                        if let Some(message) = &test.message {
+                            ui.label(egui::RichText::new(message).weak());
+                        }
+                    });
+                }
+            });
+    }
+
     fn response_pane(&mut self, ui: &mut egui::Ui) {
         let mut export = false;
         ui.horizontal(|ui| {
@@ -1453,6 +1610,42 @@ impl eframe::App for Tongs {
         self.top_bar(ctx);
         self.sidebar(ctx);
         self.curl_modal(ctx);
+
+        egui::TopBottomPanel::bottom("post_script_panel")
+            .resizable(true)
+            .default_height(96.0)
+            .min_height(28.0)
+            .show(ctx, |ui| {
+                egui::CollapsingHeader::new(egui::RichText::new("Post-response script").weak())
+                    .id_salt("post_script_header")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.post_script)
+                                .code_editor()
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(
+                                    "pm.test('ok', function () { pm.expect(pm.response.code).to.equal(200); });",
+                                ),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "pm.response code/headers/json()/text() · pm.test · pm.expect",
+                            )
+                            .weak()
+                            .small(),
+                        );
+                    });
+            });
+
+        if !self.test_results.is_empty() || self.script_error.is_some() {
+            egui::TopBottomPanel::bottom("script_tests_panel")
+                .resizable(true)
+                .default_height(84.0)
+                .min_height(24.0)
+                .show(ctx, |ui| self.tests_panel(ui));
+        }
 
         egui::TopBottomPanel::bottom("response_panel")
             .resizable(true)

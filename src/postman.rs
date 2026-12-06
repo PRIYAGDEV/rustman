@@ -162,6 +162,8 @@ fn parse_request(item: &Map<String, Value>) -> Option<SavedRequest> {
         auth,
         timeout_secs: None,
         insecure: false,
+        pre_request_script: String::new(),
+        post_response_script: String::new(),
     })
 }
 

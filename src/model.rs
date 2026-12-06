@@ -135,6 +135,12 @@ pub struct SavedRequest {
     /// Skip TLS certificate verification for this request (`curl -k`).
     #[serde(default)]
     pub insecure: bool,
+    /// JavaScript run before the request is sent.
+    #[serde(default)]
+    pub pre_request_script: String,
+    /// JavaScript run once the response arrives.
+    #[serde(default)]
+    pub post_response_script: String,
 }
 
 /// A named group of saved requests.
