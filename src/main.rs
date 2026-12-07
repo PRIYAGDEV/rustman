@@ -8,9 +8,10 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 use eframe::egui;
-use rustman::http::spawn_engine;
+use rustman::http::{spawn_engine, sync_request};
 use rustman::model::{
-    new_id, ApiKeyLocation, Auth, Collection, EnvVar, Job, Method, Reply, ResponseData, SavedRequest,
+    new_id, ApiKeyLocation, Auth, Collection, EnvVar, Job, Method, Reply, ResponseData,
+    SavedRequest, WebViewMode,
 };
 use rustman::store::Workspace;
 use rustman::{curl, highlight, interp, postman};
@@ -28,6 +29,7 @@ enum SidebarSection {
     Collections,
     History,
     Environment,
+    Settings,
 }
 
 /// A deferred sidebar mutation, applied after the borrow of the workspace ends.
@@ -95,6 +97,7 @@ fn build_job(
     body: &str,
     auth: &Auth,
     vars: &HashMap<String, String>,
+    proxy_url: Option<String>,
 ) -> Option<Job> {
     let url = interp::interpolate(url.trim(), vars);
     if url.is_empty() {
@@ -143,6 +146,7 @@ fn build_job(
         headers,
         body,
         auth,
+        proxy_url,
     })
 }
 
@@ -323,6 +327,17 @@ impl Rustman {
     }
 
     fn send(&mut self) {
+        let proxy_url = if self.workspace.settings.server.enabled {
+            let trimmed = self.workspace.settings.server.proxy_url.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        };
+
         let Some(job) = build_job(
             self.method,
             &self.url,
@@ -330,6 +345,7 @@ impl Rustman {
             &self.body,
             &self.auth,
             &self.interpolated_vars,
+            proxy_url,
         ) else {
             return;
         };
@@ -480,6 +496,12 @@ impl Rustman {
                         .clicked()
                     {
                         self.section = SidebarSection::Environment;
+                    }
+                    if ui
+                        .selectable_label(self.section == SidebarSection::Settings, "BYO")
+                        .clicked()
+                    {
+                        self.section = SidebarSection::Settings;
                     }
                 });
                 ui.separator();
@@ -671,6 +693,150 @@ impl Rustman {
                                 });
                             });
                         workspace.environment = env;
+                    }
+                    SidebarSection::Settings => {
+                        let mut settings = workspace.settings.clone();
+                        let mut test_webview = false;
+                        let mut push_cloud = false;
+                        let mut pull_cloud = false;
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_scroll")
+                            .show(ui, |ui| {
+                                ui.strong("BYO Cloud (Workspace Sync)");
+                                dirty |= ui
+                                    .checkbox(&mut settings.cloud.enabled, "Enable cloud sync")
+                                    .changed();
+                                ui.label(egui::RichText::new("Endpoint URL").weak());
+                                dirty |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut settings.cloud.endpoint_url,
+                                        )
+                                        .hint_text("https://sync.example.com/workspace")
+                                        .desired_width(ui.available_width() - 16.0),
+                                    )
+                                    .changed();
+                                ui.label(egui::RichText::new("Bearer Token").weak());
+                                dirty |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut settings.cloud.auth_token)
+                                            .password(true)
+                                            .hint_text("optional token")
+                                            .desired_width(ui.available_width() - 16.0),
+                                    )
+                                    .changed();
+                                ui.horizontal(|ui| {
+                                    let ready = settings.cloud.enabled
+                                        && !settings.cloud.endpoint_url.trim().is_empty();
+                                    if ui
+                                        .add_enabled(ready, egui::Button::new("Push"))
+                                        .clicked()
+                                    {
+                                        push_cloud = true;
+                                    }
+                                    if ui
+                                        .add_enabled(ready, egui::Button::new("Pull"))
+                                        .clicked()
+                                    {
+                                        pull_cloud = true;
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.strong("BYO Server (Proxy / Local)");
+                                dirty |= ui
+                                    .checkbox(
+                                        &mut settings.server.enabled,
+                                        "Route HTTP via custom proxy",
+                                    )
+                                    .changed();
+                                ui.label(egui::RichText::new("Proxy URL").weak());
+                                dirty |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut settings.server.proxy_url,
+                                        )
+                                        .hint_text("http://127.0.0.1:8080")
+                                        .desired_width(ui.available_width() - 16.0),
+                                    )
+                                    .changed();
+                                ui.horizontal(|ui| {
+                                    ui.label("Local server port:");
+                                    dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(&mut settings.server.local_port)
+                                                .range(1024..=65535),
+                                        )
+                                        .changed();
+                                });
+
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.strong("BYO WebView");
+                                ui.horizontal(|ui| {
+                                    dirty |= ui
+                                        .selectable_value(
+                                            &mut settings.webview.mode,
+                                            WebViewMode::SystemBrowser,
+                                            "System",
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .selectable_value(
+                                            &mut settings.webview.mode,
+                                            WebViewMode::CustomExecutable,
+                                            "Custom",
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .selectable_value(
+                                            &mut settings.webview.mode,
+                                            WebViewMode::Disabled,
+                                            "Off",
+                                        )
+                                        .changed();
+                                });
+                                if settings.webview.mode == WebViewMode::CustomExecutable {
+                                    ui.label(egui::RichText::new("Executable path").weak());
+                                    dirty |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut settings.webview.executable_path,
+                                            )
+                                            .hint_text("msedge.exe")
+                                            .desired_width(ui.available_width() - 16.0),
+                                        )
+                                        .changed();
+                                    ui.label(egui::RichText::new("Args ({url} placeholder)").weak());
+                                    dirty |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut settings.webview.extra_args,
+                                            )
+                                            .hint_text("--app={url}")
+                                            .desired_width(ui.available_width() - 16.0),
+                                        )
+                                        .changed();
+                                }
+                                if ui.button("Open current URL in WebView").clicked() {
+                                    test_webview = true;
+                                }
+                            });
+
+                        workspace.settings = settings;
+                        if test_webview {
+                            let target = self.url.trim().to_string();
+                            self.open_in_webview(&workspace.settings.webview, &target);
+                        }
+                        if push_cloud {
+                            self.cloud_push(&workspace);
+                        }
+                        if pull_cloud {
+                            self.cloud_pull(&mut workspace);
+                            dirty = true;
+                        }
                     }
                 }
             });
@@ -982,6 +1148,11 @@ impl Rustman {
 
         let mut copy_body = false;
         let mut export_curl = false;
+        let mut open_webview = false;
+        let is_html = content_type
+            .map(|value| value.to_ascii_lowercase().contains("html"))
+            .unwrap_or(false)
+            || body.trim_start().starts_with('<');
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -999,6 +1170,9 @@ impl Rustman {
                 }
                 if ui.button("Copy").clicked() {
                     copy_body = true;
+                }
+                if is_html && ui.button("Open in WebView").clicked() {
+                    open_webview = true;
                 }
             });
         });
@@ -1045,6 +1219,142 @@ impl Rustman {
                 &self.auth,
             );
             self.copy_to_clipboard(&cmd, "Copied cURL command");
+        }
+        if open_webview {
+            let preview_path = std::env::temp_dir().join("rustman-preview.html");
+            match std::fs::write(&preview_path, &body) {
+                Ok(()) => {
+                    let target = preview_path.to_string_lossy().into_owned();
+                    let cfg = self.workspace.settings.webview.clone();
+                    self.open_in_webview(&cfg, &target);
+                }
+                Err(err) => self.error = Some(format!("preview write error: {err}")),
+            }
+        }
+    }
+
+    fn open_in_webview(&mut self, cfg: &rustman::model::WebViewConfig, target: &str) {
+        if target.trim().is_empty() {
+            self.error = Some("no URL or file to open in WebView".to_string());
+            return;
+        }
+        match cfg.mode {
+            WebViewMode::Disabled => {
+                self.notice = Some("BYO WebView is disabled in settings".to_string());
+            }
+            WebViewMode::SystemBrowser => {
+                let res = if cfg!(windows) {
+                    std::process::Command::new("cmd")
+                        .args(["/C", "start", "", target])
+                        .spawn()
+                } else if cfg!(target_os = "macos") {
+                    std::process::Command::new("open").arg(target).spawn()
+                } else {
+                    std::process::Command::new("xdg-open").arg(target).spawn()
+                };
+                match res {
+                    Ok(_) => self.notice = Some("Opened in system browser".to_string()),
+                    Err(err) => self.error = Some(format!("failed to open browser: {err}")),
+                }
+            }
+            WebViewMode::CustomExecutable => {
+                let exe = cfg.executable_path.trim();
+                if exe.is_empty() {
+                    self.error = Some("set WebView executable path in BYO settings".to_string());
+                    return;
+                }
+                let args: Vec<String> = if cfg.extra_args.trim().is_empty() {
+                    vec![target.to_string()]
+                } else {
+                    let mut replaced = false;
+                    let mut out: Vec<String> = cfg
+                        .extra_args
+                        .split_whitespace()
+                        .map(|part| {
+                            if part.contains("{url}") {
+                                replaced = true;
+                                part.replace("{url}", target)
+                            } else {
+                                part.to_string()
+                            }
+                        })
+                        .collect();
+                    if !replaced {
+                        out.push(target.to_string());
+                    }
+                    out
+                };
+                match std::process::Command::new(exe).args(&args).spawn() {
+                    Ok(_) => self.notice = Some(format!("Opened in {exe}")),
+                    Err(err) => self.error = Some(format!("failed to launch {exe}: {err}")),
+                }
+            }
+        }
+    }
+
+    fn cloud_push(&mut self, workspace: &Workspace) {
+        #[derive(serde::Serialize)]
+        struct SyncPayload<'a> {
+            collections: &'a [Collection],
+            environment: &'a rustman::model::Environment,
+        }
+        let url = workspace.settings.cloud.endpoint_url.trim().to_string();
+        let token = workspace.settings.cloud.auth_token.trim().to_string();
+        let Ok(body) = serde_json::to_string_pretty(&SyncPayload {
+            collections: &workspace.collections,
+            environment: &workspace.environment,
+        }) else {
+            self.error = Some("failed to serialize workspace for cloud sync".to_string());
+            return;
+        };
+
+        let result = sync_request(Method::Put, &url, &token, Some(body));
+        match result {
+            Ok((status, _)) if (200..300).contains(&status) => {
+                self.error = None;
+                self.notice = Some(format!("Pushed workspace to BYO cloud ({status})"));
+            }
+            Ok((status, text)) => {
+                self.error = Some(format!("cloud push failed ({status}): {text}"));
+            }
+            Err(err) => self.error = Some(format!("cloud push error: {err}")),
+        }
+    }
+
+    fn cloud_pull(&mut self, workspace: &mut Workspace) {
+        #[derive(serde::Deserialize)]
+        struct SyncPayload {
+            #[serde(default)]
+            collections: Vec<Collection>,
+            #[serde(default)]
+            environment: Option<rustman::model::Environment>,
+        }
+        let url = workspace.settings.cloud.endpoint_url.trim().to_string();
+        let token = workspace.settings.cloud.auth_token.trim().to_string();
+        match sync_request(Method::Get, &url, &token, None) {
+            Ok((status, text)) if (200..300).contains(&status) => {
+                match serde_json::from_str::<SyncPayload>(&text) {
+                    Ok(payload) => {
+                        workspace.collections = payload.collections;
+                        if let Some(env) = payload.environment {
+                            workspace.environment = env;
+                        }
+                        self.selected = None;
+                        self.error = None;
+                        self.notice = Some(format!(
+                            "Pulled {} collection(s) from BYO cloud",
+                            workspace.collections.len()
+                        ));
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("invalid cloud workspace JSON: {err}"));
+                    }
+                }
+            }
+            Ok((status, text)) => {
+                self.error = Some(format!("cloud pull failed ({status}): {text}"));
+            }
+            Err(err) => self.error = Some(format!("cloud pull error: {err}")),
         }
     }
 
@@ -1179,6 +1489,7 @@ fn selftest() -> i32 {
         headers: Vec::new(),
         body: None,
         auth: Auth::None,
+        proxy_url: None,
     };
 
     if job_tx.send(job).is_err() {
@@ -1306,6 +1617,7 @@ mod tests {
             "{\"t\":\"{{token}}\"}",
             &Auth::None,
             &vars(),
+            None,
         )
         .expect("a job");
 
@@ -1323,7 +1635,7 @@ mod tests {
             username: "{{user}}".to_string(),
             password: "{{token}}".to_string(),
         };
-        let job = build_job(Method::Get, "{{base}}/x", "", "", &auth, &vars()).expect("a job");
+        let job = build_job(Method::Get, "{{base}}/x", "", "", &auth, &vars(), None).expect("a job");
         assert_eq!(
             job.auth,
             Auth::Basic {
@@ -1335,7 +1647,7 @@ mod tests {
 
     #[test]
     fn empty_url_after_interpolation_sends_nothing() {
-        assert!(build_job(Method::Get, "   ", "", "", &Auth::None, &HashMap::new()).is_none());
+        assert!(build_job(Method::Get, "   ", "", "", &Auth::None, &HashMap::new(), None).is_none());
     }
 
     #[test]
@@ -1348,6 +1660,7 @@ mod tests {
             "",
             &Auth::None,
             &vars,
+            None,
         )
         .expect("a job");
 
