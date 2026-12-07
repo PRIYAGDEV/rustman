@@ -654,6 +654,7 @@ impl Tongs {
                     egui::TextEdit::singleline(&mut self.url)
                         .hint_text("https://httpbin.org/get")
                         .desired_width((ui.available_width() - 108.0).max(120.0))
+                        .clip_text(true)
                         .font(egui::TextStyle::Monospace),
                 );
 
@@ -2640,9 +2641,7 @@ impl Tongs {
                     match result {
                         Ok(body) => {
                             let job = highlight::layout_job_for(ui, body, "JSON", &["json"]);
-                            ui.add(
-                                egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend),
-                            );
+                            ui.add(egui::Label::new(job));
                         }
                         Err(err) => {
                             ui.label(
@@ -2943,18 +2942,15 @@ impl Tongs {
             || body.trim_start().starts_with('{')
             || body.trim_start().starts_with('[');
 
-        egui::ScrollArea::both()
+        egui::ScrollArea::vertical()
             .id_salt("response_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if is_json {
                     let job = highlight::json_layout_job(ui, &body);
-                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
+                    ui.add(egui::Label::new(job));
                 } else {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(body).monospace())
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                    );
+                    ui.add(egui::Label::new(egui::RichText::new(body).monospace()));
                 }
             });
     }
@@ -2962,6 +2958,14 @@ impl Tongs {
 
 impl eframe::App for Tongs {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui(ctx);
+    }
+}
+
+impl Tongs {
+    /// Draws one frame. Split out of [`eframe::App::update`] so the whole
+    /// layout can be exercised headlessly in tests.
+    fn ui(&mut self, ctx: &egui::Context) {
         self.drain_replies();
         self.drain_oauth();
         self.drain_runner();
@@ -3115,6 +3119,160 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bounding box of everything one frame painted, at the given size.
+    fn frame_extent(app: &mut Tongs, ctx: &egui::Context, size: egui::Vec2) -> egui::Rect {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| app.ui(ctx));
+
+        let mut rect = egui::Rect::NOTHING;
+        for clipped in &output.shapes {
+            let bounds = clipped
+                .shape
+                .visual_bounding_rect()
+                .intersect(clipped.clip_rect);
+            if bounds.is_positive() {
+                rect = rect.union(bounds);
+            }
+        }
+        rect
+    }
+
+    fn headless_app() -> Tongs {
+        let (reply_tx, reply_rx) = channel::<Reply>();
+        let engine = spawn_engine(reply_tx).expect("the engine should start");
+        Tongs::new(engine, reply_rx)
+    }
+
+    #[test]
+    fn the_layout_stays_inside_the_window_and_does_not_drift() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        let size = egui::vec2(1280.0, 800.0);
+
+        let extents: Vec<egui::Rect> = (0..12)
+            .map(|_| frame_extent(&mut app, &ctx, size))
+            .collect();
+
+        for (index, rect) in extents.iter().enumerate() {
+            assert!(
+                rect.max.x <= size.x + 1.0,
+                "frame {index} painted to x={} (window is {} wide)",
+                rect.max.x,
+                size.x
+            );
+            assert!(
+                rect.max.y <= size.y + 1.0,
+                "frame {index} painted to y={} (window is {} tall)",
+                rect.max.y,
+                size.y
+            );
+        }
+
+        let warm = extents[6];
+        let last = extents[11];
+        assert!(
+            (warm.width() - last.width()).abs() < 1.0,
+            "layout width drifted from {} to {} over six frames",
+            warm.width(),
+            last.width()
+        );
+        assert!(
+            (warm.height() - last.height()).abs() < 1.0,
+            "layout height drifted from {} to {} over six frames",
+            warm.height(),
+            last.height()
+        );
+    }
+
+    #[test]
+    fn the_layout_also_holds_in_a_narrow_window() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        let size = egui::vec2(640.0, 480.0);
+
+        let first = frame_extent(&mut app, &ctx, size);
+        let mut last = first;
+        for _ in 0..8 {
+            last = frame_extent(&mut app, &ctx, size);
+        }
+
+        assert!(
+            last.max.x <= size.x + 1.0,
+            "narrow layout painted to x={} (window is {} wide)",
+            last.max.x,
+            size.x
+        );
+    }
+
+    /// A window full of the widest content the app can produce.
+    fn load_wide_content(app: &mut Tongs) {
+        app.url = format!("https://example.test/{}", "segment/".repeat(40));
+        app.headers_text = (0..30)
+            .map(|index| format!("X-Header-{index}: {}", "v".repeat(120)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.body = format!("{{\"key\":\"{}\"}}", "x".repeat(4000));
+        app.tab = RequestTab::GraphQl;
+        app.kind = RequestKind::GraphQl;
+        app.graphql_query = format!("query {{ {} }}", "field ".repeat(400));
+        app.graphql_variables = format!("{{\"a\":\"{}\"}}", "y".repeat(2000));
+        app.response = Some(ResponseData {
+            status: 200,
+            status_text: "OK".to_string(),
+            headers: vec![(
+                "content-type".to_string(),
+                "application/json".to_string(),
+            )],
+            body: format!("{{\"a\":\"{}\"}}", "z".repeat(5000)),
+            elapsed: Duration::from_millis(12),
+        });
+        app.test_results = (0..10)
+            .map(|index| TestResult {
+                name: format!("test number {index} with a fairly long name"),
+                passed: index % 2 == 0,
+                message: Some("expected 1 to equal 2".to_string()),
+            })
+            .collect();
+        app.curl_open = true;
+        app.curl_text = format!("curl {}https://a.test", "-H 'X-Pad: y' ".repeat(40));
+    }
+
+    #[test]
+    fn wide_content_settles_instead_of_creeping() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        load_wide_content(&mut app);
+
+        let size = egui::vec2(1280.0, 800.0);
+        let extents: Vec<egui::Rect> = (0..16)
+            .map(|_| frame_extent(&mut app, &ctx, size))
+            .collect();
+
+        let warm = extents[8];
+        let last = extents[15];
+        assert!(
+            (warm.width() - last.width()).abs() < 1.0,
+            "content width crept from {} to {} over seven frames",
+            warm.width(),
+            last.width()
+        );
+        assert!(
+            (warm.height() - last.height()).abs() < 1.0,
+            "content height crept from {} to {} over seven frames",
+            warm.height(),
+            last.height()
+        );
+        assert!(
+            (warm.min.x - last.min.x).abs() < 1.0,
+            "content drifted horizontally from x={} to x={}",
+            warm.min.x,
+            last.min.x
+        );
+    }
 
     #[test]
     fn deleting_a_collection_keeps_the_selection_aligned() {
