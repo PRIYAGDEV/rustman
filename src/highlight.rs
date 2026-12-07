@@ -80,6 +80,31 @@ pub fn layout_job_for(
     )
 }
 
+/// Like [`layout_job_for`], but wrapped at `wrap_width`.
+///
+/// Text editors must hand egui a galley that respects the width they were given.
+/// An unbounded job makes the widget measure itself as infinitely wide, so it
+/// grows a little every frame and pushes everything to its right off screen.
+pub fn editor_layout_job(
+    ui: &egui::Ui,
+    text: &str,
+    name: &str,
+    extensions: &[&str],
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    with_wrap(layout_job_for(ui, text, name, extensions), wrap_width)
+}
+
+/// Bounds a layout job to `wrap_width` so a text editor cannot grow sideways.
+fn with_wrap(mut job: egui::text::LayoutJob, wrap_width: f32) -> egui::text::LayoutJob {
+    job.wrap.max_width = if wrap_width.is_finite() {
+        wrap_width.max(1.0)
+    } else {
+        f32::INFINITY
+    };
+    job
+}
+
 /// Highlighting core, free of any [`egui::Ui`] so it can be unit-tested.
 ///
 /// `dark_mode` selects the theme, `font_id` is applied to every section and
@@ -368,6 +393,18 @@ mod tests {
         assert_eq!(job.sections[0].format.font_id, font());
         assert_eq!(job.text, big);
         assert_eq!(job.wrap.max_width, f32::INFINITY);
+    }
+
+    #[test]
+    fn editor_jobs_are_bounded_to_the_editor_width() {
+        let job = with_wrap(layout_job("fn main() {}", true, font(), fallback(), json_syntax_ref()), 240.0);
+        assert_eq!(job.wrap.max_width, 240.0);
+
+        let unmeasured = with_wrap(layout_job("x", true, font(), fallback(), json_syntax_ref()), f32::NAN);
+        assert_eq!(unmeasured.wrap.max_width, f32::INFINITY);
+
+        let tiny = with_wrap(layout_job("x", true, font(), fallback(), json_syntax_ref()), 0.0);
+        assert_eq!(tiny.wrap.max_width, 1.0);
     }
 
     #[test]
