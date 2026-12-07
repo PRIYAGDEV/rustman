@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::model::{AppSettings, Collection, Environment, HistoryEntry, Method};
+use crate::model::{new_id, AppSettings, Collection, Environment, HistoryEntry, Method};
 
 /// Saved collections document.
 const COLLECTIONS_FILE: &str = "collections.json";
@@ -78,7 +78,7 @@ impl Workspace {
 
     /// Persists the workspace to an arbitrary directory.
     pub fn save_to(&self, base: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(base)?;
+        create_private_dir(base)?;
 
         write_json(base, COLLECTIONS_FILE, &self.collections)?;
         write_json(base, ENVIRONMENT_FILE, &self.environment)?;
@@ -106,8 +106,18 @@ impl Workspace {
 /// Saves one standalone document into the user's directory.
 pub fn save_document<T: Serialize + ?Sized>(name: &str, value: &T) -> std::io::Result<()> {
     let base = dir();
-    std::fs::create_dir_all(&base)?;
+    create_private_dir(&base)?;
     write_json(&base, name, value)
+}
+
+fn create_private_dir(base: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(base)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 /// Loads one standalone document, falling back to `Default` when missing.
@@ -142,15 +152,22 @@ fn write_json<T: Serialize + ?Sized>(base: &Path, name: &str, value: &T) -> std:
     write_atomic(base, name, json.as_bytes())
 }
 
-/// Writes `bytes` to `<name>.tmp`, then renames it over `<name>`.
+/// Writes `bytes` to a unique `<name>.<id>.tmp`, then renames it over `<name>`.
 fn write_atomic(base: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
     let target = base.join(name);
-    let tmp = base.join(format!("{name}.tmp"));
+    let tmp = base.join(format!("{name}.{}.tmp", new_id("w")));
 
     {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
         file.write_all(bytes)?;
         // Best effort: get the bytes onto disk before the rename publishes them.
         let _ = file.sync_all();

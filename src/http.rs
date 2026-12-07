@@ -207,6 +207,26 @@ pub async fn execute(
     })
 }
 
+/// Returns true when `url` uses `https://` or targets a local loopback dev server.
+pub fn is_allowed_sync_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return true;
+    }
+    for prefix in [
+        "http://localhost",
+        "http://127.0.0.1",
+        "http://[::1]",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with(':') || rest.starts_with('/') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Executes a synchronous one-shot HTTP call for BYO cloud workspace sync.
 pub fn sync_request(
     method: Method,
@@ -214,6 +234,15 @@ pub fn sync_request(
     token: &str,
     body: Option<String>,
 ) -> Result<(u16, String), String> {
+    let url = url.trim();
+    if !is_allowed_sync_url(url) {
+        return Err(
+            "BYO cloud sync requires an https:// URL (or http://localhost for local dev)"
+                .to_string(),
+        );
+    }
+
+    let https_only = url.to_ascii_lowercase().starts_with("https://");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -221,8 +250,9 @@ pub fn sync_request(
 
     runtime.block_on(async move {
         let client = reqwest::Client::builder()
+            .https_only(https_only)
             .timeout(Duration::from_secs(15))
-            .user_agent(concat!("rustman/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("tongs/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|err| describe(&err))?;
 
@@ -276,5 +306,17 @@ mod tests {
     fn percent_encodes_reserved_bytes() {
         assert_eq!(percent_encode("a b&c=d"), "a%20b%26c%3Dd");
         assert_eq!(percent_encode("safe-._~"), "safe-._~");
+    }
+
+    #[test]
+    fn sync_request_rejects_cleartext_remote_http() {
+        assert!(is_allowed_sync_url("https://sync.example.com/ws"));
+        assert!(is_allowed_sync_url("http://127.0.0.1:4010/ws"));
+        assert!(is_allowed_sync_url("http://localhost:8080/ws"));
+        assert!(!is_allowed_sync_url("http://sync.example.com/ws"));
+        assert!(!is_allowed_sync_url("http://localhost.evil.com/ws"));
+        let err = sync_request(Method::Get, "http://sync.example.com/ws", "tok", None)
+            .expect_err("cleartext remote http must be rejected");
+        assert!(err.contains("https://"));
     }
 }

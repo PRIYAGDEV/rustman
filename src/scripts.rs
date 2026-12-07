@@ -12,6 +12,10 @@ use rquickjs::{CaughtError, CatchResultExt, Context, Runtime};
 
 /// Wall-clock budget for one script.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// Heap memory limit for one script runtime (32 MiB).
+pub const MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+/// Stack size limit for one script runtime (1 MiB).
+pub const MAX_STACK_SIZE_BYTES: usize = 1024 * 1024;
 
 /// One `pm.test` result.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +46,7 @@ pub struct ScriptResponse {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptOutcome {
     pub variables: HashMap<String, String>,
+    pub removed_variables: Vec<String>,
     pub headers: Vec<(String, String)>,
     pub tests: Vec<TestResult>,
     pub error: Option<String>,
@@ -51,7 +56,12 @@ pub struct ScriptOutcome {
 const PRELUDE: &str = r#"
 var pm = (function () {
   var data = __data;
-  var vars = data.vars || {};
+  var vars = Object.create(null);
+  if (data.vars) {
+    Object.keys(data.vars).forEach(function (k) {
+      vars[k] = data.vars[k];
+    });
+  }
   var headers = (data.request && data.request.headers ? data.request.headers : []).map(function (pair) {
     return { key: String(pair[0]), value: String(pair[1]) };
   });
@@ -195,6 +205,7 @@ pub fn run(
 ) -> ScriptOutcome {
     let mut base = ScriptOutcome {
         variables: variables.clone(),
+        removed_variables: Vec::new(),
         headers: request.headers.clone(),
         tests: Vec::new(),
         error: None,
@@ -212,6 +223,8 @@ pub fn run(
         }
     };
 
+    runtime.set_memory_limit(MEMORY_LIMIT_BYTES);
+    runtime.set_max_stack_size(MAX_STACK_SIZE_BYTES);
     let started = Instant::now();
     runtime.set_interrupt_handler(Some(Box::new(move || started.elapsed() > TIMEOUT)));
 
@@ -282,6 +295,11 @@ pub fn run(
                         .unwrap_or_else(|| value.to_string());
                     (key.clone(), text)
                 })
+                .collect();
+            base.removed_variables = variables
+                .keys()
+                .filter(|k| !base.variables.contains_key(*k))
+                .cloned()
                 .collect();
         }
 
@@ -479,5 +497,36 @@ mod tests {
             started.elapsed() < TIMEOUT + Duration::from_secs(5),
             "interrupt handler did not fire"
         );
+    }
+
+    #[test]
+    fn memory_limit_stops_unbounded_allocation() {
+        let outcome = run(
+            "var a = 'x'; while (true) { a = a + a; }",
+            &request(),
+            None,
+            &HashMap::new(),
+        );
+        assert!(outcome.error.is_some());
+    }
+
+    #[test]
+    fn stack_limit_stops_deep_recursion() {
+        let outcome = run(
+            "function f() { return f(); } f();",
+            &request(),
+            None,
+            &HashMap::new(),
+        );
+        assert!(outcome.error.is_some());
+    }
+
+    #[test]
+    fn unset_removes_existing_variable_and_reports_removal() {
+        let initial = HashMap::from([("token".to_string(), "secret".to_string())]);
+        let outcome = run("pm.variables.unset('token');", &request(), None, &initial);
+        assert!(outcome.error.is_none());
+        assert!(!outcome.variables.contains_key("token"));
+        assert_eq!(outcome.removed_variables, vec!["token".to_string()]);
     }
 }

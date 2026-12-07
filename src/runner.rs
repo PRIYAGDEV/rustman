@@ -187,7 +187,10 @@ pub fn spawn(
 ) {
     let engine = engine.clone();
     engine.clone().handle().spawn(async move {
-        let iterations = config.iterations.max(1);
+        let mut iterations = config.iterations.max(1);
+        if !config.data.is_empty() {
+            iterations = iterations.min(config.data.len() as u32);
+        }
         let mut run = LastRun {
             collection,
             started_at: unix_seconds(),
@@ -277,6 +280,9 @@ async fn run_one(
         &vars,
     );
     if has_pre {
+        for key in &pre.removed_variables {
+            vars.remove(key);
+        }
         for (key, value) in &pre.variables {
             vars.insert(key.clone(), value.clone());
         }

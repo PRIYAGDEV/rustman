@@ -437,6 +437,10 @@ impl Tongs {
             }
             self.test_results.extend(outcome.tests);
             headers_source = outcome.headers;
+            for key in &outcome.removed_variables {
+                vars.remove(key);
+                self.session_vars.remove(key);
+            }
             for (key, value) in outcome.variables {
                 vars.insert(key.clone(), value.clone());
                 self.session_vars.insert(key, value);
@@ -598,6 +602,9 @@ impl Tongs {
                             self.script_error = Some(format!("post-response script: {err}"));
                         }
                         self.test_results.extend(outcome.tests);
+                        for key in &outcome.removed_variables {
+                            self.session_vars.remove(key);
+                        }
                         for (key, value) in outcome.variables {
                             self.session_vars.insert(key, value);
                         }
@@ -1599,7 +1606,7 @@ impl Tongs {
             return;
         }
 
-        match std::fs::read_to_string(&path) {
+        match read_bounded_file(std::path::Path::new(&path), MAX_IMPORT_BYTES) {
             Ok(text) => match postman::parse_collection(&text) {
                 Ok(mut collections) => {
                     let count = collections.len();
@@ -1759,7 +1766,7 @@ impl Tongs {
             return;
         };
 
-        let text = match std::fs::read_to_string(&path) {
+        let text = match read_bounded_file(&path, MAX_IMPORT_BYTES) {
             Ok(text) => text,
             Err(err) => {
                 self.notice = Some(format!("cannot read {}: {err}", path.display()));
@@ -3173,9 +3180,8 @@ impl Tongs {
             }
         }
         if open_webview {
-            let preview_path = std::env::temp_dir().join("rustman-preview.html");
-            match std::fs::write(&preview_path, &body) {
-                Ok(()) => {
+            match write_private_preview_html(&body) {
+                Ok(preview_path) => {
                     let target = preview_path.to_string_lossy().into_owned();
                     let cfg = self.workspace.settings.webview.clone();
                     self.open_in_webview(&cfg, &target);
@@ -3186,23 +3192,30 @@ impl Tongs {
     }
 
     fn open_in_webview(&mut self, cfg: &tongs::model::WebViewConfig, target: &str) {
-        if target.trim().is_empty() {
-            self.error = Some("no URL or file to open in WebView".to_string());
-            return;
-        }
+        let safe_target = match validate_webview_target(target) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.error = Some(err);
+                return;
+            }
+        };
         match cfg.mode {
             WebViewMode::Disabled => {
                 self.notice = Some("BYO WebView is disabled in settings".to_string());
             }
             WebViewMode::SystemBrowser => {
                 let res = if cfg!(windows) {
-                    std::process::Command::new("cmd")
-                        .args(["/C", "start", "", target])
+                    std::process::Command::new("rundll32")
+                        .args(["url.dll,FileProtocolHandler", &safe_target])
                         .spawn()
                 } else if cfg!(target_os = "macos") {
-                    std::process::Command::new("open").arg(target).spawn()
+                    std::process::Command::new("open")
+                        .args(["--", &safe_target])
+                        .spawn()
                 } else {
-                    std::process::Command::new("xdg-open").arg(target).spawn()
+                    std::process::Command::new("xdg-open")
+                        .args(["--", &safe_target])
+                        .spawn()
                 };
                 match res {
                     Ok(_) => self.notice = Some("Opened in system browser".to_string()),
@@ -3216,7 +3229,7 @@ impl Tongs {
                     return;
                 }
                 let args: Vec<String> = if cfg.extra_args.trim().is_empty() {
-                    vec![target.to_string()]
+                    vec!["--".to_string(), safe_target.clone()]
                 } else {
                     let mut replaced = false;
                     let mut out: Vec<String> = cfg
@@ -3225,14 +3238,15 @@ impl Tongs {
                         .map(|part| {
                             if part.contains("{url}") {
                                 replaced = true;
-                                part.replace("{url}", target)
+                                part.replace("{url}", &safe_target)
                             } else {
                                 part.to_string()
                             }
                         })
                         .collect();
                     if !replaced {
-                        out.push(target.to_string());
+                        out.push("--".to_string());
+                        out.push(safe_target);
                     }
                     out
                 };
@@ -3397,6 +3411,87 @@ impl Tongs {
             self.persist();
         }
     }
+}
+
+/// Maximum size (20 MiB) accepted for Postman/OpenAPI import files.
+const MAX_IMPORT_BYTES: u64 = 20 * 1024 * 1024;
+
+fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+
+    let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
+    if !meta.is_file() {
+        return Err("import path is not a regular file".to_string());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("file exceeds {} MiB import limit", max_bytes / (1024 * 1024)));
+    }
+    let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut buf = String::new();
+    file.take(max_bytes + 1)
+        .read_to_string(&mut buf)
+        .map_err(|err| err.to_string())?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("file exceeds {} MiB import limit", max_bytes / (1024 * 1024)));
+    }
+    Ok(buf)
+}
+
+fn preview_dir() -> std::path::PathBuf {
+    store::dir().join("previews")
+}
+
+fn write_private_preview_html(body: &str) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+
+    let dir = preview_dir();
+    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let path = dir.join(format!("preview-{}.html", new_id("html")));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).map_err(|err| err.to_string())?;
+    file.write_all(body.as_bytes()).map_err(|err| err.to_string())?;
+    Ok(path)
+}
+
+fn validate_webview_target(target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("no URL or file to open in WebView".to_string());
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control()) {
+        return Err("refusing unsafe WebView target".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    let candidate = std::path::Path::new(trimmed);
+    let base = std::fs::canonicalize(preview_dir()).map_err(|_| {
+        "WebView only allows http://, https://, or generated preview HTML files".to_string()
+    })?;
+    let canon = std::fs::canonicalize(candidate).map_err(|_| {
+        "WebView only allows http://, https://, or generated preview HTML files".to_string()
+    })?;
+    let is_html = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html"));
+    if canon.starts_with(&base) && is_html {
+        return Ok(canon.to_string_lossy().into_owned());
+    }
+    Err("WebView only allows http://, https://, or generated preview HTML files".to_string())
 }
 
 /// Headless smoke test: performs one GET through the real engine and prints the
@@ -3694,5 +3789,16 @@ mod tests {
         assert_eq!(loaded.graphql_query, "query { a }");
         assert!(loaded.graphql_variables.is_empty());
         assert!(loaded.pre_request_script.is_empty());
+    }
+
+    #[test]
+    fn webview_target_allows_http_https_and_rejects_flags_or_other_schemes() {
+        assert!(validate_webview_target("https://httpbin.org/get").is_ok());
+        assert!(validate_webview_target("http://127.0.0.1:4010/test").is_ok());
+        assert!(validate_webview_target("").is_err());
+        assert!(validate_webview_target("--gpu-launcher=calc").is_err());
+        assert!(validate_webview_target("file:///etc/passwd").is_err());
+        assert!(validate_webview_target("ms-msdt:/id").is_err());
+        assert!(validate_webview_target("https://example.com/\ncalc").is_err());
     }
 }
