@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn json_sample_yields_multiple_colored_sections() {
-        let sample = "{\n  \"name\": \"rustman\",\n  \"count\": 42,\n  \"ok\": true,\n  \
+        let sample = "{\n  \"name\": \"tongs\",\n  \"count\": 42,\n  \"ok\": true,\n  \
                       \"items\": [1, 2, null],\n  \"nested\": { \"k\": \"v\" }\n}\n";
 
         let job = layout_job(sample, true, font(), fallback(), json_syntax_ref());

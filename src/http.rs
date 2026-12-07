@@ -136,7 +136,7 @@ pub async fn execute(
         proxied_client = reqwest::Client::builder()
             .proxy(proxy)
             .timeout(Duration::from_secs(30))
-            .user_agent(concat!("rustman/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("tongs/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|err| describe(&err))?;
         &proxied_client

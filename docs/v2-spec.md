@@ -1,4 +1,4 @@
-# Rustman v2 — feature specification
+# Tongs v2 — feature specification
 
 Handoff spec for the next build phase. Written from the user's brief of
 2026-12-06. Implement in the order given; each numbered section is independently
@@ -8,7 +8,7 @@ verifiable.
 
 - Native Rust only: **no Tauri, no Electron, no webview, no Node**.
 - `eframe = "=0.29.1"` stays pinned; do not upgrade eframe/egui to 0.30+.
-- Single binary, state as JSON under `~/.rustman/`, background work on tokio.
+- Single binary, state as JSON under `~/.tongs/`, background work on tokio.
 - Targets Linux, macOS and Windows.
 - Original binary-size budget was **15 MB**. That budget is now in tension with
   this list (see Conflicts) — confirm with the user before treating it as a hard gate.
@@ -19,7 +19,7 @@ verifiable.
 - **Every cargo command needs** `export PATH="/e/dev/mingw64/bin:/e/dev/cargo/bin:$PATH"`.
   Without it the build dies with `dlltool ... Invalid bfd target` because a
   32-bit `C:\MinGW\bin` sits on the machine PATH.
-- Verify with `cargo test`, `cargo build --release`, `./target/release/rustman.exe --selftest`.
+- Verify with `cargo test`, `cargo build --release`, `./target/release/tongs.exe --selftest`.
 
 ## Current state (commit 823433b)
 
@@ -90,7 +90,7 @@ placement, and `http.rs` injects them. Still to add:
 - Results panel replaces the response pane while running: `# | Request |
   Status | Time | Tests passed/failed`, green row = all pass or no tests, red =
   any failure. Footer: `Total: X requests, Y passed, Z failed, W ms`.
-- "Stop" aborts mid-run. Persist last run to `~/.rustman/last-run.json`.
+- "Stop" aborts mid-run. Persist last run to `~/.tongs/last-run.json`.
 - Run the loop in a tokio task; stream progress through the existing mpsc channel
   (`RunProgress` variant). Uses `tokio::time::sleep` for delays.
 - No parallel execution, no stop-on-first-failure.
@@ -149,7 +149,7 @@ placement, and `http.rs` injects them. Still to add:
   dot + target URL, "Stop" shuts it down.
 - Match method + path; sleep the delay; unmatched → 404 "No mock matched".
 - Log panel of incoming requests in real time.
-- `axum = "0.8"`, `tower = "0.5"`; persist to `~/.rustman/mocks.json`.
+- `axum = "0.8"`, `tower = "0.5"`; persist to `~/.tongs/mocks.json`.
 - Graceful shutdown via `CancellationToken`. No TLS, no auth, no chaining.
 
 ## 11. Monitors
@@ -162,7 +162,7 @@ placement, and `http.rs` injects them. Still to add:
   file with a TODO. Notify on failure always; success only behind an opt-in
   toggle (default off).
 - Row shows name, interval, last run, status dot. Click → last run results.
-- Persist to `~/.rustman/monitors.json`; reschedule enabled monitors on startup.
+- Persist to `~/.tongs/monitors.json`; reschedule enabled monitors on startup.
 - No email/SMS/Slack.
 
 ## Conflicts to resolve with the user before coding them
