@@ -1,340 +1,338 @@
-//! cURL command parser (import) and formatter (export).
+//! cURL import and export.
+//!
+//! Importing accepts the shapes people actually paste: `curl 'url' -H 'K: V'`,
+//! backslash line continuations, `--json`, `-u user:pass`, `-k` and
+//! `--max-time`. Unknown flags are skipped rather than rejected, so a copied
+//! browser command still imports.
 
-use crate::model::{new_id, ApiKeyLocation, Auth, Method, SavedRequest};
+use crate::model::{ApiKeyLocation, Auth, Method};
 
-/// Result of parsing a `curl` command line.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParsedCurl {
+/// Everything one `curl` command line can set on a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CurlRequest {
     pub method: Method,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub body: Option<String>,
     pub auth: Auth,
-    pub max_time_secs: Option<f64>,
+    pub timeout_secs: Option<u64>,
     pub insecure: bool,
 }
 
-impl ParsedCurl {
-    /// Converts this parsed cURL into a [`SavedRequest`] ready to store or load.
-    pub fn into_saved_request(self) -> SavedRequest {
-        SavedRequest {
-            id: new_id("req"),
-            name: String::new(),
-            method: self.method,
-            url: self.url,
-            headers: self.headers,
-            body: self.body,
-            auth: self.auth,
+/// Splits a command line into words, honouring quotes and continuations.
+pub fn tokenize(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                has_token = true;
+                for inner in chars.by_ref() {
+                    if inner == '\'' {
+                        break;
+                    }
+                    current.push(inner);
+                }
+            }
+            '"' => {
+                has_token = true;
+                while let Some(inner) = chars.next() {
+                    match inner {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(escaped) = chars.next() {
+                                current.push(escaped);
+                            }
+                        }
+                        other => current.push(other),
+                    }
+                }
+            }
+            '\\' => match chars.peek() {
+                // A backslash before a newline is a continuation, not a word.
+                Some('\n') | Some('\r') => {
+                    chars.next();
+                }
+                Some(_) => {
+                    has_token = true;
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                }
+                None => {}
+            },
+            c if c.is_whitespace() => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            other => {
+                has_token = true;
+                current.push(other);
+            }
         }
     }
+
+    if has_token {
+        tokens.push(current);
+    }
+
+    tokens
 }
 
-/// Parses a `curl` command (with single/double quotes and `\` line continuations)
-/// into a [`ParsedCurl`].
-pub fn parse_curl(input: &str) -> Result<ParsedCurl, String> {
-    let tokens = tokenize(input)?;
-    if tokens.is_empty() {
-        return Err("paste a curl command first".to_string());
+/// Parses one `curl` command into request fields.
+pub fn parse(input: &str) -> Result<CurlRequest, String> {
+    let tokens = tokenize(input);
+    let mut index = 0;
+
+    while index < tokens.len() && !tokens[index].eq_ignore_ascii_case("curl") {
+        index += 1;
     }
-
-    let mut iter = tokens.into_iter().peekable();
-    if iter
-        .peek()
-        .is_some_and(|t| t.eq_ignore_ascii_case("curl"))
-    {
-        iter.next();
+    if index >= tokens.len() {
+        return Err("not a curl command: expected it to start with `curl`".to_string());
     }
+    index += 1;
 
-    let mut explicit_method: Option<Method> = None;
-    let mut url: Option<String> = None;
-    let mut headers: Vec<(String, String)> = Vec::new();
-    let mut body: Option<String> = None;
-    let mut auth = Auth::None;
-    let mut max_time_secs: Option<f64> = None;
-    let mut insecure = false;
-    let mut is_json = false;
-
-    while let Some(tok) = iter.next() {
-        if tok == "-X" || tok == "--request" {
-            let val = iter
-                .next()
-                .ok_or_else(|| format!("missing method after {tok}"))?;
-            explicit_method = Some(parse_method(&val)?);
-        } else if let Some(rest) = tok.strip_prefix("-X") {
-            if !rest.is_empty() {
-                explicit_method = Some(parse_method(rest)?);
-            }
-        } else if tok == "-H" || tok == "--header" {
-            let val = iter
-                .next()
-                .ok_or_else(|| format!("missing header after {tok}"))?;
-            if let Some((k, v)) = val.split_once(':') {
-                let key = k.trim().to_string();
-                if !key.is_empty() {
-                    headers.push((key, v.trim().to_string()));
-                }
-            }
-        } else if tok == "-d"
-            || tok == "--data"
-            || tok == "--data-raw"
-            || tok == "--data-binary"
-            || tok == "--data-urlencode"
-        {
-            let val = iter
-                .next()
-                .ok_or_else(|| format!("missing body after {tok}"))?;
-            match &mut body {
-                Some(existing) => {
-                    existing.push('&');
-                    existing.push_str(&val);
-                }
-                None => body = Some(val),
-            }
-        } else if tok == "--json" {
-            let val = iter
-                .next()
-                .ok_or_else(|| "missing JSON body after --json".to_string())?;
-            body = Some(val);
-            is_json = true;
-        } else if tok == "-u" || tok == "--user" {
-            let val = iter
-                .next()
-                .ok_or_else(|| format!("missing credentials after {tok}"))?;
-            let (username, password) = val
-                .split_once(':')
-                .map(|(u, p)| (u.to_string(), p.to_string()))
-                .unwrap_or((val, String::new()));
-            auth = Auth::Basic { username, password };
-        } else if tok == "--max-time" || tok == "-m" {
-            let val = iter
-                .next()
-                .ok_or_else(|| format!("missing seconds after {tok}"))?;
-            let secs: f64 = val
-                .parse()
-                .map_err(|_| format!("invalid --max-time value: {val}"))?;
-            if secs <= 0.0 || !secs.is_finite() {
-                return Err(format!("invalid --max-time value: {val}"));
-            }
-            max_time_secs = Some(secs);
-        } else if tok == "-k" || tok == "--insecure" {
-            insecure = true;
-        } else if tok == "-A" || tok == "--user-agent" {
-            let val = iter
-                .next()
-                .ok_or_else(|| format!("missing user-agent after {tok}"))?;
-            headers.push(("User-Agent".to_string(), val));
-        } else if tok == "--url" {
-            let val = iter
-                .next()
-                .ok_or_else(|| "missing URL after --url".to_string())?;
-            url = Some(val);
-        } else if !tok.starts_with('-') && url.is_none() {
-            url = Some(tok);
-        }
-    }
-
-    let url = url.ok_or_else(|| "no URL found in curl command".to_string())?;
-
-    if is_json {
-        if !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        {
-            headers.push(("Content-Type".to_string(), "application/json".to_string()));
-        }
-        if !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
-        {
-            headers.push(("Accept".to_string(), "application/json".to_string()));
-        }
-    }
-
-    let method = match explicit_method {
-        Some(m) => m,
-        None if body.is_some() => Method::Post,
-        None => Method::Get,
+    let mut request = CurlRequest {
+        method: Method::Get,
+        ..CurlRequest::default()
     };
+    let mut method_set = false;
+    let mut body_parts: Vec<String> = Vec::new();
+    let mut json_body = false;
+    let mut max_time: Option<u64> = None;
 
-    Ok(ParsedCurl {
-        method,
-        url,
-        headers,
-        body: body.unwrap_or_default(),
-        auth,
-        max_time_secs,
-        insecure,
-    })
+    while index < tokens.len() {
+        let token = tokens[index].clone();
+        index += 1;
+
+        let (flag, inline_value) = match token.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag.to_string(), Some(value.to_string())),
+            _ => (token.clone(), None),
+        };
+
+        let take_value = |index: &mut usize| -> Option<String> {
+            if let Some(value) = inline_value.clone() {
+                return Some(value);
+            }
+            let value = tokens.get(*index).cloned();
+            if value.is_some() {
+                *index += 1;
+            }
+            value
+        };
+
+        match flag.as_str() {
+            "-X" | "--request" => {
+                if let Some(value) = take_value(&mut index) {
+                    request.method = parse_method(&value);
+                    method_set = true;
+                }
+            }
+            "-H" | "--header" => {
+                if let Some(value) = take_value(&mut index) {
+                    if let Some((key, header_value)) = value.split_once(':') {
+                        let key = key.trim().to_string();
+                        let header_value = header_value.trim().to_string();
+                        if !key.is_empty() {
+                            request.headers.push((key, header_value));
+                        }
+                    }
+                }
+            }
+            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" | "--data-urlencode" => {
+                if let Some(value) = take_value(&mut index) {
+                    body_parts.push(value);
+                }
+            }
+            "--json" => {
+                if let Some(value) = take_value(&mut index) {
+                    body_parts.push(value);
+                    json_body = true;
+                }
+            }
+            "-u" | "--user" => {
+                if let Some(value) = take_value(&mut index) {
+                    let (username, password) = value
+                        .split_once(':')
+                        .map(|(user, pass)| (user.to_string(), pass.to_string()))
+                        .unwrap_or((value, String::new()));
+                    request.auth = Auth::Basic { username, password };
+                }
+            }
+            "-m" | "--max-time" => {
+                if let Some(value) = take_value(&mut index) {
+                    max_time = value.trim().parse::<f64>().ok().map(|secs| secs.ceil() as u64);
+                }
+            }
+            "-k" | "--insecure" => request.insecure = true,
+            "--url" => {
+                if let Some(value) = take_value(&mut index) {
+                    request.url = value;
+                }
+            }
+            "-b" | "--cookie" | "-c" | "--cookie-jar" | "-A" | "--user-agent" | "-e" | "--referer"
+            | "-o" | "--output" | "-r" | "--range" | "--cert" | "--connect-timeout" => {
+                // Known flag with a value we do not model.
+                if inline_value.is_none() {
+                    index += 1;
+                }
+            }
+            other if other.starts_with('-') => {}
+            other => {
+                if request.url.is_empty() {
+                    request.url = other.to_string();
+                }
+            }
+        }
+    }
+
+    if !body_parts.is_empty() {
+        request.body = Some(body_parts.join("&"));
+        if !method_set {
+            request.method = Method::Post;
+        }
+    }
+
+    if json_body {
+        let has_content_type = request
+            .headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("content-type"));
+        if !has_content_type {
+            request
+                .headers
+                .push(("Content-Type".to_string(), "application/json".to_string()));
+        }
+    }
+
+    request.timeout_secs = max_time.filter(|secs| *secs > 0);
+
+    if request.url.trim().is_empty() {
+        return Err("curl command has no URL".to_string());
+    }
+
+    Ok(request)
 }
 
-/// Formats a request as a `curl` command: `curl -X METHOD 'URL' -H 'Key: Value' -d 'body'`.
-pub fn format_curl(
+/// Renders the current request back into a copy-pasteable `curl` command.
+pub fn format(
     method: Method,
     url: &str,
     headers: &[(String, String)],
-    body: &str,
+    body: Option<&str>,
     auth: &Auth,
+    timeout_secs: Option<u64>,
+    insecure: bool,
 ) -> String {
-    let mut parts = vec![
+    let mut url = url.to_string();
+    let mut parts: Vec<String> = vec![
         "curl".to_string(),
-        "-X".to_string(),
-        method.as_str().to_string(),
-        shell_quote(url.trim()),
+        format!("-X {}", method.as_str()),
+        quote(&url),
     ];
 
+    if let Auth::ApiKey {
+        key,
+        value,
+        location: ApiKeyLocation::Query,
+    } = auth
+    {
+        if !key.is_empty() {
+            let separator = if url.contains('?') { '&' } else { '?' };
+            url.push(separator);
+            url.push_str(key);
+            url.push('=');
+            url.push_str(value);
+            parts[2] = quote(&url);
+        }
+    }
+
     for (key, value) in headers {
-        let key = key.trim();
-        if key.is_empty() {
+        if key.trim().is_empty() {
             continue;
         }
-        parts.push("-H".to_string());
-        parts.push(shell_quote(&format!("{key}: {value}")));
+        parts.push(format!("-H {}", quote(&format!("{}: {}", key.trim(), value))));
+    }
+
+    if let Auth::Bearer { token } = auth {
+        if !token.is_empty() {
+            parts.push(format!("-H {}", quote(&format!("Authorization: Bearer {token}"))));
+        }
     }
 
     match auth {
-        Auth::None => {}
-        Auth::Bearer { token } if !token.is_empty() => {
-            if !headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-            {
-                parts.push("-H".to_string());
-                parts.push(shell_quote(&format!("Authorization: Bearer {token}")));
-            }
-        }
-        Auth::Basic { username, password }
-            if !username.is_empty() || !password.is_empty() =>
-        {
-            parts.push("-u".to_string());
-            parts.push(shell_quote(&format!("{username}:{password}")));
+        Auth::Basic { username, password } => {
+            parts.push(format!(
+                "-u {}",
+                quote(&format!("{username}:{password}"))
+            ));
         }
         Auth::ApiKey {
             key,
             value,
             location: ApiKeyLocation::Header,
         } if !key.is_empty() => {
-            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                parts.push("-H".to_string());
-                parts.push(shell_quote(&format!("{key}: {value}")));
-            }
+            parts.push(format!("-H {}", quote(&format!("{key}: {value}"))));
         }
         _ => {}
     }
 
-    if !body.is_empty() {
-        parts.push("-d".to_string());
-        parts.push(shell_quote(body));
-    }
-
-    parts.join(" ")
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn parse_method(raw: &str) -> Result<Method, String> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "GET" => Ok(Method::Get),
-        "POST" => Ok(Method::Post),
-        "PUT" => Ok(Method::Put),
-        "PATCH" => Ok(Method::Patch),
-        "DELETE" => Ok(Method::Delete),
-        other => Err(format!("unsupported HTTP method: {other}")),
-    }
-}
-
-/// Shell-like tokenizer supporting `'...'`, `"..."`, and `\` line continuations.
-fn tokenize(input: &str) -> Result<Vec<String>, String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut chars = input.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' => {
-                in_token = true;
-                let mut closed = false;
-                for c in chars.by_ref() {
-                    if c == '\'' {
-                        closed = true;
-                        break;
-                    }
-                    current.push(c);
-                }
-                if !closed {
-                    return Err("unterminated single quote in curl command".to_string());
-                }
-            }
-            '"' => {
-                in_token = true;
-                let mut closed = false;
-                while let Some(c) = chars.next() {
-                    if c == '"' {
-                        closed = true;
-                        break;
-                    }
-                    if c == '\\' {
-                        match chars.peek().copied() {
-                            Some('\n') => {
-                                chars.next();
-                            }
-                            Some('\r') => {
-                                chars.next();
-                                if chars.peek() == Some(&'\n') {
-                                    chars.next();
-                                }
-                            }
-                            Some(esc @ ('"' | '\\' | '$' | '`')) => {
-                                chars.next();
-                                current.push(esc);
-                            }
-                            _ => current.push('\\'),
-                        }
-                    } else {
-                        current.push(c);
-                    }
-                }
-                if !closed {
-                    return Err("unterminated double quote in curl command".to_string());
-                }
-            }
-            '\\' => match chars.peek().copied() {
-                Some('\n') => {
-                    chars.next();
-                }
-                Some('\r') => {
-                    chars.next();
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                }
-                Some(next) => {
-                    chars.next();
-                    in_token = true;
-                    current.push(next);
-                }
-                None => {}
-            },
-            c if c.is_whitespace() => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            c => {
-                in_token = true;
-                current.push(c);
-            }
+    if let Some(body) = body {
+        if !body.is_empty() {
+            parts.push(format!("--data-raw {}", quote(body)));
         }
     }
 
-    if in_token {
-        tokens.push(current);
+    if let Some(secs) = timeout_secs {
+        parts.push(format!("--max-time {secs}"));
     }
 
-    Ok(tokens)
+    if insecure {
+        parts.push("-k".to_string());
+    }
+
+    parts.join(" \\\n  ")
+}
+
+/// Single-quotes a value for a POSIX shell, closing the quote around any `'`.
+fn quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+
+    let safe = value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || "-._~/:@%+=,?&".contains(ch));
+    if safe {
+        return value.to_string();
+    }
+
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn parse_method(value: &str) -> Method {
+    match value.trim().to_ascii_uppercase().as_str() {
+        "POST" => Method::Post,
+        "PUT" => Method::Put,
+        "PATCH" => Method::Patch,
+        "DELETE" => Method::Delete,
+        _ => Method::Get,
+    }
 }
 
 #[cfg(test)]
@@ -342,66 +340,97 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_multiline_post_with_headers_and_body() {
-        let cmd = r#"
-            curl -X POST "https://api.example.com/items" \
-              -H 'Content-Type: application/json' \
-              -H "Authorization: Bearer tok" \
-              --data-raw '{"name":"widget"}'
-        "#;
-        let parsed = parse_curl(cmd).expect("valid curl");
+    fn parses_a_browser_style_copy() {
+        let command = "curl 'https://api.test/items?page=2' \\\n  -H 'accept: application/json' \\\n  -H 'content-type: application/json' \\\n  --data-raw '{\"a\":1}' \\\n  --compressed";
+        let parsed = parse(command).expect("should parse");
+
         assert_eq!(parsed.method, Method::Post);
-        assert_eq!(parsed.url, "https://api.example.com/items");
+        assert_eq!(parsed.url, "https://api.test/items?page=2");
         assert_eq!(
             parsed.headers,
             vec![
-                ("Content-Type".to_string(), "application/json".to_string()),
-                ("Authorization".to_string(), "Bearer tok".to_string()),
+                ("accept".to_string(), "application/json".to_string()),
+                ("content-type".to_string(), "application/json".to_string()),
             ]
         );
-        assert_eq!(parsed.body, r#"{"name":"widget"}"#);
+        assert_eq!(parsed.body.as_deref(), Some("{\"a\":1}"));
     }
 
     #[test]
-    fn parses_json_flag_user_max_time_and_insecure() {
-        let cmd = "curl https://example.com/login --json '{\"ok\":true}' -u alice:s3cr3t --max-time 12.5 -k";
-        let parsed = parse_curl(cmd).expect("valid curl");
-        assert_eq!(parsed.method, Method::Post);
-        assert_eq!(parsed.url, "https://example.com/login");
-        assert_eq!(parsed.body, "{\"ok\":true}");
+    fn honours_explicit_method_basic_auth_timeout_and_insecure() {
+        let parsed = parse("curl -X PUT https://api.test/x -u me:secret -m 2.5 -k -H 'X: 1'")
+            .expect("should parse");
+
+        assert_eq!(parsed.method, Method::Put);
         assert_eq!(
             parsed.auth,
             Auth::Basic {
-                username: "alice".to_string(),
-                password: "s3cr3t".to_string(),
+                username: "me".to_string(),
+                password: "secret".to_string()
             }
         );
-        assert_eq!(parsed.max_time_secs, Some(12.5));
+        assert_eq!(parsed.timeout_secs, Some(3));
         assert!(parsed.insecure);
+        assert_eq!(parsed.headers, vec![("X".to_string(), "1".to_string())]);
+        assert!(parsed.body.is_none());
+    }
+
+    #[test]
+    fn json_flag_sets_the_content_type() {
+        let parsed = parse("curl --json '{\"ok\":true}' https://api.test/json").expect("parse");
+        assert_eq!(parsed.method, Method::Post);
+        assert_eq!(parsed.url, "https://api.test/json");
         assert!(parsed
             .headers
-            .iter()
-            .any(|(k, v)| k == "Content-Type" && v == "application/json"));
+            .contains(&("Content-Type".to_string(), "application/json".to_string())));
     }
 
     #[test]
-    fn rejects_unterminated_quote_and_missing_url() {
-        assert!(parse_curl("curl 'https://example.com").is_err());
-        assert!(parse_curl("curl -H 'Accept: */*'").is_err());
+    fn rejects_input_that_is_not_curl() {
+        assert!(parse("wget https://example.com").is_err());
+        assert!(parse("curl -H 'a: b'").is_err());
     }
 
     #[test]
-    fn formats_curl_with_single_quote_escaping() {
-        let out = format_curl(
+    fn export_roundtrips_into_the_parser() {
+        let headers = vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("X-Quote".to_string(), "it's here".to_string()),
+        ];
+        let command = format(
             Method::Post,
-            "https://httpbin.org/post",
-            &[("Content-Type".to_string(), "application/json".to_string())],
-            "{\"msg\":\"it's ok\"}",
-            &Auth::None,
+            "https://api.test/items",
+            &headers,
+            Some("{\"a\":1}"),
+            &Auth::Bearer {
+                token: "tok".to_string(),
+            },
+            Some(10),
+            true,
         );
+
+        let parsed = parse(&command).expect("exported command should parse");
+        assert_eq!(parsed.method, Method::Post);
+        assert_eq!(parsed.url, "https://api.test/items");
+        assert_eq!(parsed.body.as_deref(), Some("{\"a\":1}"));
+        assert_eq!(parsed.timeout_secs, Some(10));
+        assert!(parsed.insecure);
+
+        let names: Vec<&str> = parsed
+            .headers
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert!(names.contains(&"Accept"));
+        assert!(names.contains(&"X-Quote"));
+        assert!(names.contains(&"Authorization"));
+    }
+
+    #[test]
+    fn tokenizer_handles_quotes_and_escapes() {
         assert_eq!(
-            out,
-            "curl -X POST 'https://httpbin.org/post' -H 'Content-Type: application/json' -d '{\"msg\":\"it'\\''s ok\"}'"
+            tokenize("a 'b c' \"d e\" f\\ g"),
+            vec!["a", "b c", "d e", "f g"]
         );
     }
 }

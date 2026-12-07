@@ -54,6 +54,26 @@ pub enum ApiKeyLocation {
     Query,
 }
 
+/// The OAuth 2.0 grants the Auth tab can run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantType {
+    #[default]
+    AuthorizationCode,
+    ClientCredentials,
+}
+
+impl GrantType {
+    pub const ALL: [GrantType; 2] = [GrantType::AuthorizationCode, GrantType::ClientCredentials];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GrantType::AuthorizationCode => "Authorization code",
+            GrantType::ClientCredentials => "Client credentials",
+        }
+    }
+}
+
 /// Authentication attached to a saved request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -72,6 +92,41 @@ pub enum Auth {
         value: String,
         location: ApiKeyLocation,
     },
+    OAuth2 {
+        client_id: String,
+        client_secret: String,
+        auth_url: String,
+        token_url: String,
+        scope: String,
+        grant: GrantType,
+        /// Last access token obtained through "Get Token".
+        access_token: String,
+        /// Environment variable the token is also stored in.
+        token_var: String,
+    },
+}
+
+impl Auth {
+    /// Short label for the Auth dropdown.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Auth::None => "No auth",
+            Auth::Bearer { .. } => "Bearer token",
+            Auth::Basic { .. } => "Basic auth",
+            Auth::ApiKey { .. } => "API key",
+            Auth::OAuth2 { .. } => "OAuth 2.0",
+        }
+    }
+}
+
+/// How a saved request is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    #[default]
+    Http,
+    GraphQl,
+    WebSocket,
 }
 
 /// A request stored inside a collection.
@@ -84,6 +139,27 @@ pub struct SavedRequest {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub auth: Auth,
+    /// Per-request timeout in seconds; `None` uses the engine default.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Skip TLS certificate verification for this request (`curl -k`).
+    #[serde(default)]
+    pub insecure: bool,
+    /// JavaScript run before the request is sent.
+    #[serde(default)]
+    pub pre_request_script: String,
+    /// JavaScript run once the response arrives.
+    #[serde(default)]
+    pub post_response_script: String,
+    /// HTTP, GraphQL or WebSocket.
+    #[serde(default)]
+    pub kind: RequestKind,
+    /// The GraphQL document.
+    #[serde(default)]
+    pub graphql_query: String,
+    /// The GraphQL variables object, as JSON text.
+    #[serde(default)]
+    pub graphql_variables: String,
 }
 
 /// A named group of saved requests.
@@ -186,13 +262,15 @@ pub struct AppSettings {
 }
 
 /// One request handed from the UI thread to the http thread.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Job {
     pub method: Method,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
     pub auth: Auth,
+    pub timeout_secs: Option<u64>,
+    pub insecure: bool,
     pub proxy_url: Option<String>,
 }
 

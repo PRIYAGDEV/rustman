@@ -20,7 +20,7 @@ const FALLBACK_FOLDER_NAME: &str = "Untitled folder";
 /// Joins the names of nested folders, e.g. `"Parent / Child"`.
 const FOLDER_SEPARATOR: &str = " / ";
 
-/// Parses a Postman collection export into Rustman collections.
+/// Parses a Postman collection export into Tongs collections.
 ///
 /// Every folder becomes one [`Collection`] named after the folder, with nested
 /// folders flattened into `"Parent / Child"` names; requests that sit directly
@@ -160,6 +160,13 @@ fn parse_request(item: &Map<String, Value>) -> Option<SavedRequest> {
         headers,
         body,
         auth,
+        timeout_secs: None,
+        insecure: false,
+        pre_request_script: String::new(),
+        post_response_script: String::new(),
+        kind: Default::default(),
+        graphql_query: String::new(),
+        graphql_variables: String::new(),
     })
 }
 
@@ -255,7 +262,7 @@ fn parse_body(value: Option<&Value>) -> String {
         .to_string()
 }
 
-/// `request.auth`, translated into the Rustman [`Auth`] model.
+/// `request.auth`, translated into the Tongs [`Auth`] model.
 fn parse_auth(value: Option<&Value>) -> Auth {
     let Some(auth) = value.and_then(Value::as_object) else {
         return Auth::None;
@@ -347,7 +354,7 @@ mod tests {
     const FIXTURE: &str = r#"
     {
       "info": {
-        "name": "Rustman Fixture",
+        "name": "Tongs Fixture",
         "_postman_id": "0b9f8f7a-0000-4000-8000-000000000000",
         "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
       },

@@ -48,9 +48,61 @@ static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
 /// light one in light mode. The plain-text fallback colour is the widget's own
 /// text colour, so unhighlighted bodies still read correctly.
 pub fn json_layout_job(ui: &egui::Ui, text: &str) -> egui::text::LayoutJob {
+    layout_job_for(ui, text, "JSON", &["json"])
+}
+
+/// Builds a monospace layout job using the first syntax that matches `name` or
+/// one of `extensions`, falling back to plain text when neither is found.
+pub fn layout_job_for(
+    ui: &egui::Ui,
+    text: &str,
+    name: &str,
+    extensions: &[&str],
+) -> egui::text::LayoutJob {
     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
     let fallback_color = ui.visuals().text_color();
-    layout_job(text, ui.visuals().dark_mode, font_id, fallback_color)
+    let syntaxes = syntax_set();
+    let syntax = syntaxes
+        .find_syntax_by_name(name)
+        .or_else(|| {
+            extensions
+                .iter()
+                .find_map(|extension| syntaxes.find_syntax_by_extension(extension))
+        })
+        .unwrap_or_else(|| syntaxes.find_syntax_plain_text());
+
+    layout_job(
+        text,
+        ui.visuals().dark_mode,
+        font_id,
+        fallback_color,
+        syntax,
+    )
+}
+
+/// Like [`layout_job_for`], but wrapped at `wrap_width`.
+///
+/// Text editors must hand egui a galley that respects the width they were given.
+/// An unbounded job makes the widget measure itself as infinitely wide, so it
+/// grows a little every frame and pushes everything to its right off screen.
+pub fn editor_layout_job(
+    ui: &egui::Ui,
+    text: &str,
+    name: &str,
+    extensions: &[&str],
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    with_wrap(layout_job_for(ui, text, name, extensions), wrap_width)
+}
+
+/// Bounds a layout job to `wrap_width` so a text editor cannot grow sideways.
+fn with_wrap(mut job: egui::text::LayoutJob, wrap_width: f32) -> egui::text::LayoutJob {
+    job.wrap.max_width = if wrap_width.is_finite() {
+        wrap_width.max(1.0)
+    } else {
+        f32::INFINITY
+    };
+    job
 }
 
 /// Highlighting core, free of any [`egui::Ui`] so it can be unit-tested.
@@ -63,6 +115,7 @@ fn layout_job(
     dark_mode: bool,
     font_id: egui::FontId,
     fallback_color: egui::Color32,
+    syntax: &SyntaxReference,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     // No wrapping: long lines scroll instead of wrapping.
@@ -79,9 +132,8 @@ fn layout_job(
     }
 
     let syntaxes = syntax_set();
-    let (Some(syntax), Some(theme)) = (json_syntax(syntaxes), theme_for(theme_set(), dark_mode))
-    else {
-        // Missing syntax or theme: degrade to plain text rather than fail.
+    let Some(theme) = theme_for(theme_set(), dark_mode) else {
+        // Missing theme: degrade to plain text rather than fail.
         append_plain(&mut job, text, &font_id, fallback_color);
         return job;
     };
@@ -150,13 +202,6 @@ fn syntax_set() -> &'static SyntaxSet {
 
 fn theme_set() -> &'static ThemeSet {
     THEME_SET.get_or_init(ThemeSet::load_defaults)
-}
-
-/// JSON first by name, then by extension, as the default syntax set has both.
-fn json_syntax(syntax_set: &SyntaxSet) -> Option<&SyntaxReference> {
-    syntax_set
-        .find_syntax_by_name("JSON")
-        .or_else(|| syntax_set.find_syntax_by_extension("json"))
 }
 
 /// Picks a theme matching the egui visuals, with graceful degradation.
@@ -246,6 +291,12 @@ mod tests {
         egui::FontId::monospace(12.0)
     }
 
+    fn json_syntax_ref() -> &'static SyntaxReference {
+        syntax_set()
+            .find_syntax_by_name("JSON")
+            .expect("the default syntax set ships JSON")
+    }
+
     fn fallback() -> egui::Color32 {
         egui::Color32::from_rgb(0xc0, 0xc0, 0xc0)
     }
@@ -263,7 +314,7 @@ mod tests {
         let sample = "{\n  \"name\": \"rustman\",\n  \"count\": 42,\n  \"ok\": true,\n  \
                       \"items\": [1, 2, null],\n  \"nested\": { \"k\": \"v\" }\n}\n";
 
-        let job = layout_job(sample, true, font(), fallback());
+        let job = layout_job(sample, true, font(), fallback(), json_syntax_ref());
 
         assert!(
             job.sections.len() > 1,
@@ -295,7 +346,7 @@ mod tests {
         // Both modes must still produce a highlighted job.
         let sample = "{\n  \"a\": 1\n}";
         for dark_mode in [true, false] {
-            let job = layout_job(sample, dark_mode, font(), fallback());
+            let job = layout_job(sample, dark_mode, font(), fallback(), json_syntax_ref());
             assert!(job.sections.len() > 1, "dark_mode={dark_mode}");
             assert_eq!(joined(&job), sample, "dark_mode={dark_mode}");
         }
@@ -311,7 +362,7 @@ mod tests {
             "   ",
             "\n\n",
         ] {
-            let job = layout_job(sample, true, font(), fallback());
+            let job = layout_job(sample, true, font(), fallback(), json_syntax_ref());
             assert_eq!(job.text, sample, "job text for {sample:?}");
             assert_eq!(joined(&job), sample, "sections for {sample:?}");
         }
@@ -319,7 +370,7 @@ mod tests {
 
     #[test]
     fn empty_input_yields_an_empty_job() {
-        let job = layout_job("", true, font(), fallback());
+        let job = layout_job("", true, font(), fallback(), json_syntax_ref());
         assert!(job.sections.is_empty());
         assert!(job.text.is_empty());
         // Still a usable job: it must not constrain the galley width.
@@ -334,7 +385,7 @@ mod tests {
         );
         assert!(big.len() > MAX_HIGHLIGHT_BYTES);
 
-        let job = layout_job(&big, true, font(), fallback());
+        let job = layout_job(&big, true, font(), fallback(), json_syntax_ref());
 
         assert_eq!(job.sections.len(), 1, "oversized bodies get no highlighting");
         assert_eq!(job.sections[0].byte_range, 0..big.len());
@@ -342,6 +393,18 @@ mod tests {
         assert_eq!(job.sections[0].format.font_id, font());
         assert_eq!(job.text, big);
         assert_eq!(job.wrap.max_width, f32::INFINITY);
+    }
+
+    #[test]
+    fn editor_jobs_are_bounded_to_the_editor_width() {
+        let job = with_wrap(layout_job("fn main() {}", true, font(), fallback(), json_syntax_ref()), 240.0);
+        assert_eq!(job.wrap.max_width, 240.0);
+
+        let unmeasured = with_wrap(layout_job("x", true, font(), fallback(), json_syntax_ref()), f32::NAN);
+        assert_eq!(unmeasured.wrap.max_width, f32::INFINITY);
+
+        let tiny = with_wrap(layout_job("x", true, font(), fallback(), json_syntax_ref()), 0.0);
+        assert_eq!(tiny.wrap.max_width, 1.0);
     }
 
     #[test]
@@ -355,7 +418,7 @@ mod tests {
         big.push(']');
         assert!(big.len() <= MAX_HIGHLIGHT_BYTES);
 
-        let job = layout_job(&big, true, font(), fallback());
+        let job = layout_job(&big, true, font(), fallback(), json_syntax_ref());
 
         assert!(
             job.sections.len() >= MAX_STYLED_SECTIONS,
