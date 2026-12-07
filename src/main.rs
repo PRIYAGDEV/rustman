@@ -12,14 +12,13 @@ use std::time::Duration;
 
 use eframe::egui;
 use tongs::curl;
-use tongs::http::{spawn_engine, Engine};
+use tongs::http::{execute, spawn_engine, sync_request, Engine};
 use tongs::graphql;
-use tongs::http::execute;
 use tongs::mocks::{self, MockDocument, MockLogEntry, MockRoute};
 use tongs::monitors::{self, Monitor, MonitorDocument, MonitorEvent};
 use tongs::model::{
     new_id, ApiKeyLocation, Auth, Collection, EnvVar, GrantType, Job, Method, Reply, RequestKind,
-    ResponseData, SavedRequest,
+    ResponseData, SavedRequest, WebViewMode,
 };
 use tongs::oauth;
 use tongs::openapi;
@@ -45,6 +44,7 @@ enum SidebarSection {
     Environment,
     Mocks,
     Monitors,
+    Settings,
 }
 
 /// A deferred sidebar mutation, applied after the borrow of the workspace ends.
@@ -488,6 +488,17 @@ impl Tongs {
             self.method
         };
 
+        let proxy_url = if self.workspace.settings.server.enabled {
+            let trimmed = self.workspace.settings.server.proxy_url.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        };
+
         let job = Job {
             method,
             url,
@@ -496,6 +507,7 @@ impl Tongs {
             auth: interp::auth(&self.auth, &vars),
             timeout_secs: self.timeout_secs,
             insecure: self.insecure,
+            proxy_url,
         };
 
         let missing = interp::unresolved_in_job(&job, &vars);
@@ -704,6 +716,7 @@ impl Tongs {
         egui::SidePanel::left("sidebar")
             .default_width(300.0)
             .min_width(220.0)
+            .max_width(380.0)
             .resizable(true)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
@@ -737,6 +750,12 @@ impl Tongs {
                         .clicked()
                     {
                         self.section = SidebarSection::Monitors;
+                    }
+                    if ui
+                        .selectable_label(self.section == SidebarSection::Settings, "BYO")
+                        .clicked()
+                    {
+                        self.section = SidebarSection::Settings;
                     }
                 });
                 ui.separator();
@@ -860,11 +879,14 @@ impl Tongs {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.import_path)
                                     .hint_text("C:\\path\\to\\collection.json")
-                                    .desired_width(ui.available_width() - 60.0),
+                                    .desired_width((ui.available_width() - 140.0).max(80.0)),
                             );
                             if ui.button("Import").clicked() {
                                 self.import(&mut workspace);
                                 dirty = true;
+                            }
+                            if ui.button("Import cURL").clicked() {
+                                self.curl_open = true;
                             }
                         });
                     }
@@ -1306,6 +1328,150 @@ impl Tongs {
                                 });
                             });
                         workspace.environment = env;
+                    }
+                    SidebarSection::Settings => {
+                        let mut settings = workspace.settings.clone();
+                        let mut test_webview = false;
+                        let mut push_cloud = false;
+                        let mut pull_cloud = false;
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_scroll")
+                            .show(ui, |ui| {
+                                ui.strong("BYO Cloud (Workspace Sync)");
+                                dirty |= ui
+                                    .checkbox(&mut settings.cloud.enabled, "Enable cloud sync")
+                                    .changed();
+                                ui.label(egui::RichText::new("Endpoint URL").weak());
+                                dirty |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut settings.cloud.endpoint_url,
+                                        )
+                                        .hint_text("https://sync.example.com/workspace")
+                                        .desired_width(ui.available_width() - 16.0),
+                                    )
+                                    .changed();
+                                ui.label(egui::RichText::new("Bearer Token").weak());
+                                dirty |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut settings.cloud.auth_token)
+                                            .password(true)
+                                            .hint_text("optional token")
+                                            .desired_width(ui.available_width() - 16.0),
+                                    )
+                                    .changed();
+                                ui.horizontal(|ui| {
+                                    let ready = settings.cloud.enabled
+                                        && !settings.cloud.endpoint_url.trim().is_empty();
+                                    if ui
+                                        .add_enabled(ready, egui::Button::new("Push"))
+                                        .clicked()
+                                    {
+                                        push_cloud = true;
+                                    }
+                                    if ui
+                                        .add_enabled(ready, egui::Button::new("Pull"))
+                                        .clicked()
+                                    {
+                                        pull_cloud = true;
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.strong("BYO Server (Proxy / Local)");
+                                dirty |= ui
+                                    .checkbox(
+                                        &mut settings.server.enabled,
+                                        "Route HTTP via custom proxy",
+                                    )
+                                    .changed();
+                                ui.label(egui::RichText::new("Proxy URL").weak());
+                                dirty |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut settings.server.proxy_url,
+                                        )
+                                        .hint_text("http://127.0.0.1:8080")
+                                        .desired_width(ui.available_width() - 16.0),
+                                    )
+                                    .changed();
+                                ui.horizontal(|ui| {
+                                    ui.label("Local server port:");
+                                    dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(&mut settings.server.local_port)
+                                                .range(1024..=65535),
+                                        )
+                                        .changed();
+                                });
+
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.strong("BYO WebView");
+                                ui.horizontal(|ui| {
+                                    dirty |= ui
+                                        .selectable_value(
+                                            &mut settings.webview.mode,
+                                            WebViewMode::SystemBrowser,
+                                            "System",
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .selectable_value(
+                                            &mut settings.webview.mode,
+                                            WebViewMode::CustomExecutable,
+                                            "Custom",
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .selectable_value(
+                                            &mut settings.webview.mode,
+                                            WebViewMode::Disabled,
+                                            "Off",
+                                        )
+                                        .changed();
+                                });
+                                if settings.webview.mode == WebViewMode::CustomExecutable {
+                                    ui.label(egui::RichText::new("Executable path").weak());
+                                    dirty |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut settings.webview.executable_path,
+                                            )
+                                            .hint_text("msedge.exe")
+                                            .desired_width(ui.available_width() - 16.0),
+                                        )
+                                        .changed();
+                                    ui.label(egui::RichText::new("Args ({url} placeholder)").weak());
+                                    dirty |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut settings.webview.extra_args,
+                                            )
+                                            .hint_text("--app={url}")
+                                            .desired_width(ui.available_width() - 16.0),
+                                        )
+                                        .changed();
+                                }
+                                if ui.button("Open current URL in WebView").clicked() {
+                                    test_webview = true;
+                                }
+                            });
+
+                        workspace.settings = settings;
+                        if test_webview {
+                            let target = self.url.trim().to_string();
+                            self.open_in_webview(&workspace.settings.webview, &target);
+                        }
+                        if push_cloud {
+                            self.cloud_push(&workspace);
+                        }
+                        if pull_cloud {
+                            self.cloud_pull(&mut workspace);
+                            dirty = true;
+                        }
                     }
                 }
             });
@@ -2142,18 +2308,20 @@ impl Tongs {
         match self.tab {
             RequestTab::Headers => {
                 ui.label(egui::RichText::new("One per line: Key: Value").weak());
-                ui.add(
+                let size = egui::vec2(ui.available_width(), ui.available_height().max(120.0));
+                ui.add_sized(
+                    size,
                     egui::TextEdit::multiline(&mut self.headers_text)
                         .code_editor()
-                        .desired_rows(6)
                         .hint_text("Accept: application/json"),
                 );
             }
             RequestTab::Body => {
-                ui.add(
+                let size = egui::vec2(ui.available_width(), ui.available_height().max(120.0));
+                ui.add_sized(
+                    size,
                     egui::TextEdit::multiline(&mut self.body)
                         .code_editor()
-                        .desired_rows(8)
                         .hint_text("{ \"hello\": \"world\" }"),
                 );
             }
@@ -2687,6 +2855,7 @@ impl Tongs {
             auth: interp::auth(&self.auth, &vars),
             timeout_secs: self.timeout_secs,
             insecure: self.insecure,
+            proxy_url: None,
         };
 
         let client = self.engine.client(self.insecure);
@@ -2904,38 +3073,58 @@ impl Tongs {
             return;
         };
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("{} {}", response.status, response.status_text))
-                    .color(status_color(response.status))
-                    .strong(),
-            );
-            ui.label(
-                egui::RichText::new(format!(
-                    "· {} ms · {} bytes",
-                    response.elapsed.as_millis(),
-                    response.body.len()
-                ))
-                .weak(),
-            );
-        });
-
-        ui.add_space(2.0);
-        egui::CollapsingHeader::new(format!("Headers ({})", response.headers.len()))
-            .default_open(false)
-            .show(ui, |ui| {
-                for (name, value) in &response.headers {
-                    ui.label(egui::RichText::new(format!("{name}: {value}")).monospace());
-                }
-            });
-
         let content_type = response
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map(|(_, value)| value.as_str());
         let body = pretty_body(&response.body, content_type);
+        let status = response.status;
+        let status_text = response.status_text.clone();
+        let elapsed_ms = response.elapsed.as_millis();
+        let raw_len = response.body.len();
+        let resp_headers = response.headers.clone();
+
+        let mut copy_body = false;
+        let mut export_curl = false;
+        let mut open_webview = false;
+        let is_html = content_type
+            .map(|value| value.to_ascii_lowercase().contains("html"))
+            .unwrap_or(false)
+            || body.trim_start().starts_with('<');
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{status} {status_text}"))
+                    .color(status_color(status))
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new(format!("· {elapsed_ms} ms · {raw_len} bytes")).weak(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Export as cURL").clicked() {
+                    export_curl = true;
+                }
+                if ui.button("Copy").clicked() {
+                    copy_body = true;
+                }
+                if is_html && ui.button("Open in WebView").clicked() {
+                    open_webview = true;
+                }
+            });
+        });
+
+        ui.add_space(2.0);
+        egui::CollapsingHeader::new(format!("Headers ({})", resp_headers.len()))
+            .default_open(false)
+            .show(ui, |ui| {
+                for (name, value) in &resp_headers {
+                    ui.label(egui::RichText::new(format!("{name}: {value}")).monospace());
+                }
+            });
+
         let is_json = content_type
             .map(|value| value.to_ascii_lowercase().contains("json"))
             .unwrap_or(false)
@@ -2950,9 +3139,175 @@ impl Tongs {
                     let job = highlight::json_layout_job(ui, &body);
                     ui.add(egui::Label::new(job));
                 } else {
-                    ui.add(egui::Label::new(egui::RichText::new(body).monospace()));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&body).monospace())
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
                 }
             });
+
+        if copy_body {
+            match copy_to_clipboard(&body) {
+                Ok(()) => self.notice = Some("Copied response body".to_string()),
+                Err(err) => self.error = Some(err),
+            }
+        }
+        if export_curl {
+            let body_opt = if self.body.trim().is_empty() {
+                None
+            } else {
+                Some(self.body.as_str())
+            };
+            let cmd = curl::format(
+                self.method,
+                &self.url,
+                &parse_header_lines(&self.headers_text),
+                body_opt,
+                &self.auth,
+                self.timeout_secs,
+                self.insecure,
+            );
+            match copy_to_clipboard(&cmd) {
+                Ok(()) => self.notice = Some("Copied cURL command".to_string()),
+                Err(err) => self.error = Some(err),
+            }
+        }
+        if open_webview {
+            let preview_path = std::env::temp_dir().join("rustman-preview.html");
+            match std::fs::write(&preview_path, &body) {
+                Ok(()) => {
+                    let target = preview_path.to_string_lossy().into_owned();
+                    let cfg = self.workspace.settings.webview.clone();
+                    self.open_in_webview(&cfg, &target);
+                }
+                Err(err) => self.error = Some(format!("preview write error: {err}")),
+            }
+        }
+    }
+
+    fn open_in_webview(&mut self, cfg: &tongs::model::WebViewConfig, target: &str) {
+        if target.trim().is_empty() {
+            self.error = Some("no URL or file to open in WebView".to_string());
+            return;
+        }
+        match cfg.mode {
+            WebViewMode::Disabled => {
+                self.notice = Some("BYO WebView is disabled in settings".to_string());
+            }
+            WebViewMode::SystemBrowser => {
+                let res = if cfg!(windows) {
+                    std::process::Command::new("cmd")
+                        .args(["/C", "start", "", target])
+                        .spawn()
+                } else if cfg!(target_os = "macos") {
+                    std::process::Command::new("open").arg(target).spawn()
+                } else {
+                    std::process::Command::new("xdg-open").arg(target).spawn()
+                };
+                match res {
+                    Ok(_) => self.notice = Some("Opened in system browser".to_string()),
+                    Err(err) => self.error = Some(format!("failed to open browser: {err}")),
+                }
+            }
+            WebViewMode::CustomExecutable => {
+                let exe = cfg.executable_path.trim();
+                if exe.is_empty() {
+                    self.error = Some("set WebView executable path in BYO settings".to_string());
+                    return;
+                }
+                let args: Vec<String> = if cfg.extra_args.trim().is_empty() {
+                    vec![target.to_string()]
+                } else {
+                    let mut replaced = false;
+                    let mut out: Vec<String> = cfg
+                        .extra_args
+                        .split_whitespace()
+                        .map(|part| {
+                            if part.contains("{url}") {
+                                replaced = true;
+                                part.replace("{url}", target)
+                            } else {
+                                part.to_string()
+                            }
+                        })
+                        .collect();
+                    if !replaced {
+                        out.push(target.to_string());
+                    }
+                    out
+                };
+                match std::process::Command::new(exe).args(&args).spawn() {
+                    Ok(_) => self.notice = Some(format!("Opened in {exe}")),
+                    Err(err) => self.error = Some(format!("failed to launch {exe}: {err}")),
+                }
+            }
+        }
+    }
+
+    fn cloud_push(&mut self, workspace: &Workspace) {
+        #[derive(serde::Serialize)]
+        struct SyncPayload<'a> {
+            collections: &'a [Collection],
+            environment: &'a tongs::model::Environment,
+        }
+        let url = workspace.settings.cloud.endpoint_url.trim().to_string();
+        let token = workspace.settings.cloud.auth_token.trim().to_string();
+        let Ok(body) = serde_json::to_string_pretty(&SyncPayload {
+            collections: &workspace.collections,
+            environment: &workspace.environment,
+        }) else {
+            self.error = Some("failed to serialize workspace for cloud sync".to_string());
+            return;
+        };
+
+        let result = sync_request(Method::Put, &url, &token, Some(body));
+        match result {
+            Ok((status, _)) if (200..300).contains(&status) => {
+                self.error = None;
+                self.notice = Some(format!("Pushed workspace to BYO cloud ({status})"));
+            }
+            Ok((status, text)) => {
+                self.error = Some(format!("cloud push failed ({status}): {text}"));
+            }
+            Err(err) => self.error = Some(format!("cloud push error: {err}")),
+        }
+    }
+
+    fn cloud_pull(&mut self, workspace: &mut Workspace) {
+        #[derive(serde::Deserialize)]
+        struct SyncPayload {
+            #[serde(default)]
+            collections: Vec<Collection>,
+            #[serde(default)]
+            environment: Option<tongs::model::Environment>,
+        }
+        let url = workspace.settings.cloud.endpoint_url.trim().to_string();
+        let token = workspace.settings.cloud.auth_token.trim().to_string();
+        match sync_request(Method::Get, &url, &token, None) {
+            Ok((status, text)) if (200..300).contains(&status) => {
+                match serde_json::from_str::<SyncPayload>(&text) {
+                    Ok(payload) => {
+                        workspace.collections = payload.collections;
+                        if let Some(env) = payload.environment {
+                            workspace.environment = env;
+                        }
+                        self.selected = None;
+                        self.error = None;
+                        self.notice = Some(format!(
+                            "Pulled {} collection(s) from BYO cloud",
+                            workspace.collections.len()
+                        ));
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("invalid cloud workspace JSON: {err}"));
+                    }
+                }
+            }
+            Ok((status, text)) => {
+                self.error = Some(format!("cloud pull failed ({status}): {text}"));
+            }
+            Err(err) => self.error = Some(format!("cloud pull error: {err}")),
+        }
     }
 }
 
@@ -2986,7 +3341,6 @@ impl Tongs {
         }
 
         self.top_bar(ctx);
-        self.sidebar(ctx);
         self.curl_modal(ctx);
         self.runner_modal(ctx);
 
@@ -3026,11 +3380,15 @@ impl Tongs {
                 .show(ctx, |ui| self.tests_panel(ui));
         }
 
+        // The response panel is added before the sidebar so it spans the whole
+        // window width; panels only occupy what earlier panels leave behind.
         egui::TopBottomPanel::bottom("response_panel")
             .resizable(true)
-            .default_height(320.0)
-            .min_height(120.0)
+            .default_height(300.0)
+            .min_height(140.0)
             .show(ctx, |ui| self.response_pane(ui));
+
+        self.sidebar(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| self.request_pane(ui));
 

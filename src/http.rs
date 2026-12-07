@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::model::{ApiKeyLocation, Auth, Job, Reply, ResponseData};
+use crate::model::{ApiKeyLocation, Auth, Job, Method, Reply, ResponseData};
 
 /// Timeout applied when a request does not carry its own.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -125,7 +125,26 @@ pub async fn execute(
         }
     }
 
-    let mut request = client.request(job.method.to_reqwest(), &url);
+    let proxied_client;
+    let active_client = if let Some(proxy_url) = job
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|err| describe(&err))?;
+        proxied_client = reqwest::Client::builder()
+            .proxy(proxy)
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("rustman/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|err| describe(&err))?;
+        &proxied_client
+    } else {
+        client
+    };
+
+    let mut request = active_client.request(job.method.to_reqwest(), &url);
 
     if let Some(secs) = job.timeout_secs {
         if secs > 0 {
@@ -185,6 +204,41 @@ pub async fn execute(
         headers,
         body,
         elapsed: started.elapsed(),
+    })
+}
+
+/// Executes a synchronous one-shot HTTP call for BYO cloud workspace sync.
+pub fn sync_request(
+    method: Method,
+    url: &str,
+    token: &str,
+    body: Option<String>,
+) -> Result<(u16, String), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("cannot start async runtime: {err}"))?;
+
+    runtime.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .user_agent(concat!("rustman/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|err| describe(&err))?;
+
+        let mut req = client
+            .request(method.to_reqwest(), url)
+            .header("Content-Type", "application/json");
+        if !token.is_empty() {
+            req = req.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            req = req.body(body);
+        }
+        let resp = req.send().await.map_err(|err| describe(&err))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.map_err(|err| describe(&err))?;
+        Ok((status, text))
     })
 }
 

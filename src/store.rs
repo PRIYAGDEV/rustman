@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::model::{Collection, Environment, HistoryEntry, Method};
+use crate::model::{AppSettings, Collection, Environment, HistoryEntry, Method};
 
 /// Saved collections document.
 const COLLECTIONS_FILE: &str = "collections.json";
@@ -25,6 +25,8 @@ pub const LAST_RUN_FILE: &str = "last-run.json";
 pub const MOCKS_FILE: &str = "mocks.json";
 /// Monitors.
 pub const MONITORS_FILE: &str = "monitors.json";
+/// BYO cloud / server / webview settings document.
+const SETTINGS_FILE: &str = "settings.json";
 
 /// How many history entries are kept on disk and in memory.
 const HISTORY_LIMIT: usize = 100;
@@ -35,6 +37,7 @@ pub struct Workspace {
     pub collections: Vec<Collection>,
     pub environment: Environment,
     pub history: Vec<HistoryEntry>,
+    pub settings: AppSettings,
 }
 
 /// Base directory for all state (`~/.tongs`).
@@ -64,6 +67,7 @@ impl Workspace {
             collections: read_json(base, COLLECTIONS_FILE),
             environment: read_json(base, ENVIRONMENT_FILE),
             history: read_json(base, HISTORY_FILE),
+            settings: read_json(base, SETTINGS_FILE),
         }
     }
 
@@ -79,6 +83,7 @@ impl Workspace {
         write_json(base, COLLECTIONS_FILE, &self.collections)?;
         write_json(base, ENVIRONMENT_FILE, &self.environment)?;
         write_json(base, HISTORY_FILE, &self.history)?;
+        write_json(base, SETTINGS_FILE, &self.settings)?;
 
         Ok(())
     }

@@ -306,6 +306,7 @@ async fn run_one(
         auth: interp::auth(&request.auth, &vars),
         timeout_secs: request.timeout_secs,
         insecure: request.insecure,
+        proxy_url: None,
     };
 
     let name = display_name(request);

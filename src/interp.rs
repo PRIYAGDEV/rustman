@@ -344,6 +344,7 @@ mod tests {
             auth: crate::model::Auth::None,
             timeout_secs: None,
             insecure: false,
+            proxy_url: None,
         };
 
         assert_eq!(
@@ -368,6 +369,7 @@ mod tests {
             },
             timeout_secs: None,
             insecure: false,
+            proxy_url: None,
         };
 
         assert!(unresolved_in_job(&job, &vars).is_empty());

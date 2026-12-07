@@ -205,6 +205,62 @@ pub struct HistoryEntry {
     pub status: Option<u16>,
 }
 
+/// How external web pages (HTML responses, OAuth, docs) are opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebViewMode {
+    #[default]
+    SystemBrowser,
+    CustomExecutable,
+    Disabled,
+}
+
+/// Bring-your-own cloud workspace sync configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudSyncConfig {
+    pub enabled: bool,
+    pub endpoint_url: String,
+    pub auth_token: String,
+}
+
+/// Bring-your-own proxy / local server configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ByoServerConfig {
+    pub enabled: bool,
+    pub proxy_url: String,
+    pub local_port: u16,
+}
+
+impl Default for ByoServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            proxy_url: String::new(),
+            local_port: 4010,
+        }
+    }
+}
+
+/// Bring-your-own webview / browser configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebViewConfig {
+    pub mode: WebViewMode,
+    pub executable_path: String,
+    pub extra_args: String,
+}
+
+/// Persisted user settings for BYO Cloud, Server, and WebView.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub cloud: CloudSyncConfig,
+    pub server: ByoServerConfig,
+    pub webview: WebViewConfig,
+}
+
 /// One request handed from the UI thread to the http thread.
 #[derive(Clone, Debug, Default)]
 pub struct Job {
@@ -215,6 +271,7 @@ pub struct Job {
     pub auth: Auth,
     pub timeout_secs: Option<u64>,
     pub insecure: bool,
+    pub proxy_url: Option<String>,
 }
 
 /// One result handed from the http thread back to the UI.
