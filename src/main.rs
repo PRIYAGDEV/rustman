@@ -13,7 +13,7 @@ use rustman::model::{
     new_id, ApiKeyLocation, Auth, Collection, EnvVar, Job, Method, Reply, ResponseData, SavedRequest,
 };
 use rustman::store::Workspace;
-use rustman::{highlight, interp, postman};
+use rustman::{curl, highlight, interp, postman};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -272,6 +272,10 @@ struct Rustman {
     new_collection: String,
     import_path: String,
     notice: Option<String>,
+    curl_modal_open: bool,
+    curl_input: String,
+    curl_error: Option<String>,
+    curl_pending_save: Option<SavedRequest>,
 
     job_tx: UnboundedSender<Job>,
     reply_rx: Receiver<Reply>,
@@ -298,6 +302,10 @@ impl Rustman {
             new_collection: String::new(),
             import_path: String::new(),
             notice: None,
+            curl_modal_open: false,
+            curl_input: String::new(),
+            curl_error: Option::None,
+            curl_pending_save: None,
             job_tx,
             reply_rx,
             response: None,
@@ -450,6 +458,7 @@ impl Rustman {
         egui::SidePanel::left("sidebar")
             .default_width(300.0)
             .min_width(220.0)
+            .max_width(380.0)
             .resizable(true)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
@@ -570,11 +579,16 @@ impl Rustman {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.import_path)
                                     .hint_text("C:\\path\\to\\collection.json")
-                                    .desired_width(ui.available_width() - 60.0),
+                                    .desired_width((ui.available_width() - 140.0).max(80.0)),
                             );
                             if ui.button("Import").clicked() {
                                 self.import(&mut workspace);
                                 dirty = true;
+                            }
+                            if ui.button("Import cURL").clicked() {
+                                self.curl_modal_open = true;
+                                self.curl_error = None;
+                                self.curl_pending_save = None;
                             }
                         });
                     }
@@ -822,18 +836,20 @@ impl Rustman {
         match self.tab {
             RequestTab::Headers => {
                 ui.label(egui::RichText::new("One per line: Key: Value").weak());
-                ui.add(
+                let size = egui::vec2(ui.available_width(), ui.available_height().max(120.0));
+                ui.add_sized(
+                    size,
                     egui::TextEdit::multiline(&mut self.headers_text)
                         .code_editor()
-                        .desired_rows(6)
                         .hint_text("Accept: application/json"),
                 );
             }
             RequestTab::Body => {
-                ui.add(
+                let size = egui::vec2(ui.available_width(), ui.available_height().max(120.0));
+                ui.add_sized(
+                    size,
                     egui::TextEdit::multiline(&mut self.body)
                         .code_editor()
-                        .desired_rows(8)
                         .hint_text("{ \"hello\": \"world\" }"),
                 );
             }
@@ -952,38 +968,50 @@ impl Rustman {
             return;
         };
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("{} {}", response.status, response.status_text))
-                    .color(status_color(response.status))
-                    .strong(),
-            );
-            ui.label(
-                egui::RichText::new(format!(
-                    "· {} ms · {} bytes",
-                    response.elapsed.as_millis(),
-                    response.body.len()
-                ))
-                .weak(),
-            );
-        });
-
-        ui.add_space(2.0);
-        egui::CollapsingHeader::new(format!("Headers ({})", response.headers.len()))
-            .default_open(false)
-            .show(ui, |ui| {
-                for (name, value) in &response.headers {
-                    ui.label(egui::RichText::new(format!("{name}: {value}")).monospace());
-                }
-            });
-
         let content_type = response
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map(|(_, value)| value.as_str());
         let body = pretty_body(&response.body, content_type);
+        let status = response.status;
+        let status_text = response.status_text.clone();
+        let elapsed_ms = response.elapsed.as_millis();
+        let raw_len = response.body.len();
+        let resp_headers = response.headers.clone();
+
+        let mut copy_body = false;
+        let mut export_curl = false;
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{status} {status_text}"))
+                    .color(status_color(status))
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new(format!("· {elapsed_ms} ms · {raw_len} bytes")).weak(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Export as cURL").clicked() {
+                    export_curl = true;
+                }
+                if ui.button("Copy").clicked() {
+                    copy_body = true;
+                }
+            });
+        });
+
+        ui.add_space(2.0);
+        egui::CollapsingHeader::new(format!("Headers ({})", resp_headers.len()))
+            .default_open(false)
+            .show(ui, |ui| {
+                for (name, value) in &resp_headers {
+                    ui.label(egui::RichText::new(format!("{name}: {value}")).monospace());
+                }
+            });
+
         let is_json = content_type
             .map(|value| value.to_ascii_lowercase().contains("json"))
             .unwrap_or(false)
@@ -999,11 +1027,112 @@ impl Rustman {
                     ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
                 } else {
                     ui.add(
-                        egui::Label::new(egui::RichText::new(body).monospace())
+                        egui::Label::new(egui::RichText::new(&body).monospace())
                             .wrap_mode(egui::TextWrapMode::Extend),
                     );
                 }
             });
+
+        if copy_body {
+            self.copy_to_clipboard(&body, "Copied response body");
+        }
+        if export_curl {
+            let cmd = curl::format_curl(
+                self.method,
+                &self.url,
+                &parse_header_lines(&self.headers_text),
+                &self.body,
+                &self.auth,
+            );
+            self.copy_to_clipboard(&cmd, "Copied cURL command");
+        }
+    }
+
+    fn copy_to_clipboard(&mut self, text: &str, ok_notice: &str) {
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string())) {
+            Ok(()) => self.notice = Some(ok_notice.to_string()),
+            Err(err) => self.error = Some(format!("clipboard error: {err}")),
+        }
+    }
+
+    fn curl_modal(&mut self, ctx: &egui::Context) {
+        if !self.curl_modal_open {
+            return;
+        }
+        let mut open = self.curl_modal_open;
+        egui::Window::new("Import cURL")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                if self.curl_pending_save.is_none() {
+                    ui.label("Paste a curl command (supports single/double quotes and \\ line continuations):");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.curl_input)
+                            .code_editor()
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("curl -X POST 'https://httpbin.org/post' -H 'Content-Type: application/json' -d '{\"hi\":1}'"),
+                    );
+                    if let Some(err) = &self.curl_error {
+                        ui.colored_label(egui::Color32::from_rgb(0xd9, 0x30, 0x25), err);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Parse").clicked() {
+                            match curl::parse_curl(&self.curl_input) {
+                                Ok(parsed) => {
+                                    self.method = parsed.method;
+                                    self.url = parsed.url.clone();
+                                    self.headers_text = headers_to_text(&parsed.headers);
+                                    self.body = parsed.body.clone();
+                                    self.auth = parsed.auth.clone();
+                                    self.selected = None;
+                                    self.error = None;
+                                    self.curl_error = None;
+                                    self.notice = Some("Loaded cURL into editor".to_string());
+                                    self.curl_pending_save = Some(parsed.into_saved_request());
+                                }
+                                Err(err) => self.curl_error = Some(err),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.curl_modal_open = false;
+                        }
+                    });
+                } else {
+                    ui.label("Request loaded into the editor. Save to a collection?");
+                    ui.add_space(4.0);
+                    let mut chosen: Option<usize> = None;
+                    for (idx, col) in self.workspace.collections.iter().enumerate() {
+                        if ui.button(&col.name).clicked() {
+                            chosen = Some(idx);
+                        }
+                    }
+                    if let Some(col_idx) = chosen {
+                        if let Some(req) = self.curl_pending_save.take() {
+                            self.workspace.collections[col_idx].requests.push(req);
+                            let req_idx = self.workspace.collections[col_idx].requests.len() - 1;
+                            self.selected = Some((col_idx, req_idx));
+                            self.dirty = true;
+                            self.notice = Some(format!(
+                                "Saved to {}",
+                                self.workspace.collections[col_idx].name
+                            ));
+                            self.curl_modal_open = false;
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Don't save").clicked() {
+                        self.curl_pending_save = None;
+                        self.curl_modal_open = false;
+                    }
+                }
+            });
+        if !open {
+            self.curl_modal_open = false;
+            self.curl_pending_save = None;
+        }
     }
 }
 
@@ -1016,15 +1145,20 @@ impl eframe::App for Rustman {
         }
 
         self.top_bar(ctx);
-        self.sidebar(ctx);
 
+        // The response panel is added before the sidebar so it spans the whole
+        // window width; panels only occupy what earlier panels leave behind.
         egui::TopBottomPanel::bottom("response_panel")
             .resizable(true)
-            .default_height(320.0)
-            .min_height(120.0)
+            .default_height(300.0)
+            .min_height(140.0)
             .show(ctx, |ui| self.response_pane(ui));
 
+        self.sidebar(ctx);
+
         egui::CentralPanel::default().show(ctx, |ui| self.request_pane(ui));
+
+        self.curl_modal(ctx);
 
         if self.dirty {
             self.dirty = false;

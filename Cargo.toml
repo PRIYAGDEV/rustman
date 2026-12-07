@@ -14,6 +14,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+arboard = "3"
 # default-fancy uses the pure-Rust regex engine, so no oniguruma C build is needed.
 syntect = { version = "5", default-features = false, features = [
     "default-fancy",
