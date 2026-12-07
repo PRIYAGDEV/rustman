@@ -168,3 +168,7 @@ Everything lives in `~/.tongs/`:
 - Cross-compiling works as before: nothing in the crate is platform-specific
   apart from the notification backend, which is `notify-rust` on Linux,
   `osascript` on macOS and a no-op elsewhere.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
