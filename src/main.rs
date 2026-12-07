@@ -706,7 +706,7 @@ impl Tongs {
             .resizable(true)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .selectable_label(self.section == SidebarSection::Collections, "Collections")
                         .clicked()
@@ -1560,7 +1560,7 @@ impl Tongs {
                     egui::TextEdit::multiline(&mut self.curl_text)
                         .code_editor()
                         .desired_rows(8)
-                        .desired_width(f32::INFINITY)
+                        .desired_width(540.0)
                         .hint_text(
                             "curl 'https://httpbin.org/post' -H 'Accept: application/json' -d '{}'",
                         ),
@@ -2604,8 +2604,8 @@ impl Tongs {
 
         ui.add_space(4.0);
         ui.label(egui::RichText::new("Query").weak());
-        let mut query_layouter = |ui: &egui::Ui, text: &str, _wrap: f32| {
-            let job = highlight::layout_job_for(ui, text, "GraphQL", &["graphql"]);
+        let mut query_layouter = |ui: &egui::Ui, text: &str, wrap: f32| {
+            let job = highlight::editor_layout_job(ui, text, "GraphQL", &["graphql"], wrap);
             ui.fonts(|fonts| fonts.layout_job(job))
         };
         ui.add(
@@ -2619,8 +2619,8 @@ impl Tongs {
 
         ui.add_space(4.0);
         ui.label(egui::RichText::new("Variables (JSON)").weak());
-        let mut variables_layouter = |ui: &egui::Ui, text: &str, _wrap: f32| {
-            let job = highlight::layout_job_for(ui, text, "JSON", &["json"]);
+        let mut variables_layouter = |ui: &egui::Ui, text: &str, wrap: f32| {
+            let job = highlight::editor_layout_job(ui, text, "JSON", &["json"], wrap);
             ui.fonts(|fonts| fonts.layout_job(job))
         };
         ui.add(
@@ -2943,7 +2943,7 @@ impl Tongs {
             || body.trim_start().starts_with('{')
             || body.trim_start().starts_with('[');
 
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .id_salt("response_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
