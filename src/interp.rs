@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::model::{Auth, Environment};
+use crate::model::{Auth, Environment, Job};
 
 /// Collects the enabled variables of an environment into a lookup map.
 pub fn vars_from(environment: &Environment) -> HashMap<String, String> {
@@ -99,6 +99,68 @@ pub fn interpolate(template: &str, vars: &HashMap<String, String>) -> String {
 
     out.push_str(rest);
     out
+}
+
+/// Appends the names written as `{{name}}` in `text` that `vars` does not
+/// define, so a typo is reported instead of being sent literally.
+pub fn collect_unresolved(text: &str, vars: &HashMap<String, String>, out: &mut Vec<String>) {
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else { return };
+        let name = after[..end].trim();
+        if !name.is_empty() && !vars.contains_key(name) && !out.iter().any(|seen| seen == name) {
+            out.push(name.to_string());
+        }
+        rest = &after[end + 2..];
+    }
+}
+
+/// Every unresolved placeholder across one outgoing request, sorted.
+pub fn unresolved_in_job(job: &Job, vars: &HashMap<String, String>) -> Vec<String> {
+    let mut missing = Vec::new();
+
+    collect_unresolved(&job.url, vars, &mut missing);
+    for (key, value) in &job.headers {
+        collect_unresolved(key, vars, &mut missing);
+        collect_unresolved(value, vars, &mut missing);
+    }
+    if let Some(body) = &job.body {
+        collect_unresolved(body, vars, &mut missing);
+    }
+    match &job.auth {
+        Auth::None => {}
+        Auth::Bearer { token } => collect_unresolved(token, vars, &mut missing),
+        Auth::Basic { username, password } => {
+            collect_unresolved(username, vars, &mut missing);
+            collect_unresolved(password, vars, &mut missing);
+        }
+        Auth::ApiKey { key, value, .. } => {
+            collect_unresolved(key, vars, &mut missing);
+            collect_unresolved(value, vars, &mut missing);
+        }
+        Auth::OAuth2 {
+            client_id,
+            client_secret,
+            auth_url,
+            token_url,
+            scope,
+            access_token,
+            token_var,
+            ..
+        } => {
+            collect_unresolved(client_id, vars, &mut missing);
+            collect_unresolved(client_secret, vars, &mut missing);
+            collect_unresolved(auth_url, vars, &mut missing);
+            collect_unresolved(token_url, vars, &mut missing);
+            collect_unresolved(scope, vars, &mut missing);
+            collect_unresolved(access_token, vars, &mut missing);
+            collect_unresolved(token_var, vars, &mut missing);
+        }
+    }
+
+    missing.sort();
+    missing
 }
 
 #[cfg(test)]
@@ -269,5 +331,45 @@ mod tests {
         assert!(!vars.contains_key(""));
         assert_eq!(interpolate("{{host}}", &vars), "example.com");
         assert_eq!(interpolate("{{off}}", &vars), "{{off}}");
+    }
+
+    #[test]
+    fn unresolved_names_are_listed_once_and_sorted() {
+        let vars = vars(&[("base", "https://example.com")]);
+        let job = crate::model::Job {
+            method: crate::model::Method::Get,
+            url: "{{base}}/{{missing}}/{{missing}}".to_string(),
+            headers: vec![("X-Thing".to_string(), "{{other}}".to_string())],
+            body: Some("{\"a\":\"{{base}}\"}".to_string()),
+            auth: crate::model::Auth::None,
+            timeout_secs: None,
+            insecure: false,
+        };
+
+        assert_eq!(
+            unresolved_in_job(&job, &vars),
+            vec!["missing".to_string(), "other".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_fully_resolved_request_reports_nothing() {
+        let vars = vars(&[("base", "https://example.com"), ("user", "priyag")]);
+        let job = crate::model::Job {
+            method: crate::model::Method::Get,
+            url: "{{base}}/x".to_string(),
+            headers: vec![(
+                "Authorization".to_string(),
+                "Bearer {{user}}".to_string(),
+            )],
+            body: None,
+            auth: crate::model::Auth::Bearer {
+                token: "{{user}}".to_string(),
+            },
+            timeout_secs: None,
+            insecure: false,
+        };
+
+        assert!(unresolved_in_job(&job, &vars).is_empty());
     }
 }

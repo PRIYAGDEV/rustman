@@ -498,6 +498,13 @@ impl Tongs {
             insecure: self.insecure,
         };
 
+        let missing = interp::unresolved_in_job(&job, &vars);
+        self.notice = if missing.is_empty() {
+            None
+        } else {
+            Some(format!("unresolved variable(s): {}", missing.join(", ")))
+        };
+
         match self.engine.submit(job.clone()) {
             Ok(()) => {
                 self.in_flight = true;
@@ -1263,19 +1270,26 @@ impl Tongs {
                                     .num_columns(3)
                                     .striped(true)
                                     .show(ui, |ui| {
+                                        let mut changed = false;
                                         for var in env.vars.iter_mut() {
-                                            ui.checkbox(&mut var.enabled, "");
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut var.key)
-                                                    .hint_text("key")
-                                                    .desired_width(90.0),
-                                            );
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut var.value)
-                                                    .hint_text("value")
-                                                    .desired_width(110.0),
-                                            );
+                                            changed |= ui.checkbox(&mut var.enabled, "").changed();
+                                            changed |= ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut var.key)
+                                                        .hint_text("key")
+                                                        .desired_width(90.0),
+                                                )
+                                                .changed();
+                                            changed |= ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut var.value)
+                                                        .hint_text("value")
+                                                        .desired_width(110.0),
+                                                )
+                                                .changed();
                                             ui.end_row();
+                                        }
+                                        if changed {
                                             dirty = true;
                                         }
                                     });
