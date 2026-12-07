@@ -3145,6 +3145,11 @@ mod tests {
             auth: Auth::Bearer {
                 token: "tok".to_string(),
             },
+            timeout_secs: Some(12),
+            insecure: true,
+            kind: RequestKind::GraphQl,
+            graphql_query: "query { a }".to_string(),
+            ..SavedRequest::default()
         };
 
         let loaded = load_request(&request);
@@ -3153,5 +3158,11 @@ mod tests {
         assert_eq!(loaded.headers_text, "Content-Type: application/json");
         assert_eq!(loaded.body, "{\"a\":1}");
         assert!(matches!(loaded.auth, Auth::Bearer { ref token } if token == "tok"));
+        assert_eq!(loaded.timeout_secs, Some(12));
+        assert!(loaded.insecure);
+        assert_eq!(loaded.kind, RequestKind::GraphQl);
+        assert_eq!(loaded.graphql_query, "query { a }");
+        assert!(loaded.graphql_variables.is_empty());
+        assert!(loaded.pre_request_script.is_empty());
     }
 }

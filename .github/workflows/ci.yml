@@ -30,4 +30,4 @@ jobs:
         run: cargo build --locked --all-targets
 
       - name: Test
-        run: cargo test --locked --lib
+        run: cargo test --locked --all-targets
